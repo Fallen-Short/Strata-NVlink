@@ -1,14 +1,14 @@
 # Upstream tracking
 
-States checked with `gh` on **2026-12-27** (`gh pr view <n> --repo Niko1221/Strata --json number,state,mergedAt`).
+States checked with `gh` on **2026-12-27** (posting session, same day) (`gh pr view <n> --repo Niko1221/Strata --json number,state,mergedAt`).
 Re-run before pasting any draft — a merge or a rebased base changes what the post should say.
 
 | PR | title (short) | author | state | our relation | draft | posted |
 |---|---|---|---|---|---|---|
-| [#10671](https://github.com/Niko1221/Strata/pull/10671) | ncx: pin h_lat/h_ycpu, restrict f16tc to sm_70, improve pool staging | @oberdfr | OPEN | **makes `NCX_PP_STAGE=64` mandatory on 16 GB cards**; −20.8 % 16K prefill unpinned | `DRAFT-10671-pp-begin-staging.md` | — |
-| [#11306](https://github.com/Niko1221/Strata/pull/11306) | ncx: sm_70 FP16 WMMA grouped expert kernels | @aleesposito85 | OPEN | adopted (Batch 1) | `DRAFT-11306-07-08-volta-validation.md` | — |
-| [#11307](https://github.com/Niko1221/Strata/pull/11307) | ncx: sm_70 GDP prompt-scan kernels | @aleesposito85 | OPEN | adopted (Batch 1) | same file, lead-in B | — |
-| [#11308](https://github.com/Niko1221/Strata/pull/11308) | ncx: sm_70 FP16 WMMA attention/indexer/top-k | @aleesposito85 | OPEN | adopted (Batch 1) | same file, lead-in C | — |
+| [#10671](https://github.com/Niko1221/Strata/pull/10671) | ncx: pin h_lat/h_ycpu, restrict f16tc to sm_70, improve pool staging | @oberdfr | OPEN | **makes `NCX_PP_STAGE=64` mandatory on 16 GB cards**; −20.8 % 16K prefill unpinned | `DRAFT-10671-pp-begin-staging.md` | **posted** <https://github.com/Niko1221/Strata/pull/10671#issuecomment-8122404142> |
+| [#11306](https://github.com/Niko1221/Strata/pull/11306) | ncx: sm_70 FP16 WMMA grouped expert kernels | @aleesposito85 | OPEN | adopted (Batch 1) | `DRAFT-11306-07-08-volta-validation.md` | **posted** <https://github.com/Niko1221/Strata/pull/11306#issuecomment-8122431816> |
+| [#11307](https://github.com/Niko1221/Strata/pull/11307) | ncx: sm_70 GDP prompt-scan kernels | @aleesposito85 | OPEN | adopted (Batch 1) | same file, lead-in B | **posted** <https://github.com/Niko1221/Strata/pull/11307#issuecomment-8122434538> |
+| [#11308](https://github.com/Niko1221/Strata/pull/11308) | ncx: sm_70 FP16 WMMA attention/indexer/top-k | @aleesposito85 | OPEN | adopted (Batch 1) | same file, lead-in C | **posted** <https://github.com/Niko1221/Strata/pull/11308#issuecomment-8122436942> |
 | [#11085](https://github.com/Niko1221/Strata/pull/11085) | CUDA: opt-in `STRATA_HC_FAST` hyper-connection read | — | OPEN | measured, **no serve-side gain**, kept opt-in | none (nothing to add beyond §9.12) | — |
 | [#11172](https://github.com/Niko1221/Strata/pull/11172) | ncx: opt-in peer-side sum of expert rows (`NCX_PEER_SUM=1`) | @Sugoi-TI | OPEN | measured (§9.14): no prefill gain, flag stays off | *none needed — negative result, already in the report* | — |
 | [#11236](https://github.com/Niko1221/Strata/pull/11236) | dsv41 + `quant/x86/dot_avx2.cpp` + multi-GPU borrow/DMA | @RubenTorney | OPEN | `dot_avx2.cpp` slice measured (§9.15): 0-ULP verified for `_opt`/`_x4`/`_mt`, 1.23–1.34× single-row and 1.8–2.7× multi-token on AVX2, **IQ1_M regresses 0.68×**; not adopted (CPU path unused here) | `DRAFT-11236-dotavx2-verification.md` | **posted** <https://github.com/Niko1221/Strata/pull/11236#issuecomment-8121972768> |

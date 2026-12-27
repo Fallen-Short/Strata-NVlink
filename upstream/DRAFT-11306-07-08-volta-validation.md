@@ -1,7 +1,12 @@
 # Draft comments — PRs #11306 / #11307 / #11308 (@aleesposito85)
 
-*One shared evidence block, three lead-ins. Paste the lead-in + the shared block under each PR (the lead-in
-differs so nobody sees an identical copy-paste three times). Nothing is posted yet.*
+*One shared evidence block, three lead-ins. **Posted 2026-12-27** as comments: #11306
+<https://github.com/Niko1221/Strata/pull/11306#issuecomment-8122431816>, #11307
+<https://github.com/Niko1221/Strata/pull/11307#issuecomment-8122434538>, #11308
+<https://github.com/Niko1221/Strata/pull/11308#issuecomment-8122436942>. Each comment is its lead-in + the shared
+block, so no two are identical. Two fixes before posting: the per-kernel test names are now attributed to the PR
+that actually carries them (exp_test = #11306, gdp_test = #11307, mqa/idx/topk = #11308, whose body says its own
+kernels are NOT bit-identical), and the build-duration claim cites 36 cores as §9.3/§9.8 measured it.*
 
 ---
 
@@ -10,7 +15,7 @@ differs so nobody sees an identical copy-paste three times). Nothing is posted y
 > Integration check from a second Volta box, and an end-to-end parity result to go with your kernel-level ones:
 > on 2× V100-SXM2-**16GB** running the full ncx engine with the expert tier, all three of your sm_70 PRs land
 > **+7.7 % prefill at 4K and +96.2 % at 16K** with **bit-identical greedy output** versus the same build without
-> them. Per-kernel timings below, in case it helps your review queue.
+> them. The engine-level numbers, the `[pp-pool]` traces and the parity gate are below.
 
 ## Lead-in B — #11307 (GDP prompt-scan)
 
@@ -32,7 +37,7 @@ differs so nobody sees an identical copy-paste three times). Nothing is posted y
 
 **Rig.** 2× Tesla V100-SXM2-16GB (sm_70, SXM2 NVLink), CUDA 12.8, Linux + Docker, base `b931c3063`,
 `NemoChonk-Nano-95B-A7B-Ultra` pack, `ncx bench`, ctx 32768, gen 128, `--peer-device 1`, expert tier in host RAM
-(43.5 GiB RSS, hit rate 0.7525). Build is sm_70-only (`arch=70`), 41 build steps, ~6 min.
+(43.5 GiB RSS, hit rate 0.7525). Build is sm_70-only (`arch=70`): 41 build steps, ~6 min on 36 cores.
 
 **Throughput.** `b0` = the same base with a non-Volta patch layer only; `b1` = that layer plus your three PRs;
 both with `NCX_PP_STAGE=64` (see the caveat at the end — it is not one of your patches).
@@ -73,9 +78,11 @@ VERDICT: IDENTICAL greedy token streams
 
 That is b0-without-your-kernels vs b1-with-them, so the kernels changed speed and nothing else, and it includes
 the `S=4` super-batch path (whole 16K prompt in one batch), which is where I would have expected a
-non-deterministic reduction or a tile-edge handling difference to show up. Your own numbers
-(`mqa_test` error against FP64 equal to the original at 1.67e-3, `idx_test` 1e-7 relative, `topk_test` identical)
-are the kernel-level half; this is the engine-level half.
+non-deterministic reduction or a tile-edge handling difference to show up. Your per-kernel evidence across the three
+PR bodies (`tests/exp_test`: 0 differing pairs in #11306; `tests/gdp_test`: bit-exact with the same FP64-reference
+error in #11307; `mqa_test` error against FP64 equal to the original's 1.67e-3, `idx_test` relative difference 1e-7,
+`topk_test` identical output in #11308) is the kernel-level half; this is the engine-level half, and it holds even
+for the #11308 kernels, which your PR correctly labels *not* bit-identical to the old ones.
 
 **What this box cannot check.** sm_70-only build, so no multi-arch/sm_75 regression signal; no Windows; no
 layer-split; and the model is a 95B-A7B MoE with a host-RAM expert tier, so decode-side conclusions do not

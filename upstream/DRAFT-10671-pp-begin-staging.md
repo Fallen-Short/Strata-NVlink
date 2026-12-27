@@ -1,6 +1,6 @@
 # Draft comment — PR #10671 (@oberdfr)
 
-*Paste as an issue comment on https://github.com/Niko1221/Strata/pull/10671 . Nothing is posted yet.*
+*Posted 2026-12-27 as a comment: https://github.com/Niko1221/Strata/pull/10671#issuecomment-8122404142 . Body below is what was sent (everything under the `---`). Two changes from the first draft: the unsourced "~295 MiB free" claim became the sourced 15.52 GiB-of-16 GiB figure, and the 967-hot-slots/33 %-eviction line now says which arms it compares (base vs auto-grow), as §9.6 frames it.*
 
 ---
 
@@ -25,22 +25,26 @@ differs, and the run-to-run spread we measured for this same arm was 1.8 % (910.
 same image and env). So **auto-grow vs pinned = 615.0 → 926.8 (+50.7 %)**.
 
 **Why the super-batch collapses.** Auto-grow ("grow dynamic staging slots up to 256 using spare borrowed pool
-headroom") takes the scratch region that `pp_lm` needs to hold the whole prompt. With it on, the 16K prefill is
+headroom") trades against the region the super-batch needs: the auto-grow build's log shows it taking slots
+(`+ 64 staging slots (0.20 GiB), scratch region now 192 slots` in the non-auto-grow base, against
+`84 stg groups` during 16K prefill in the auto-grow arm vs `140` in the base arm), and the 16K prefill is
 forced into `S=1`: one expert-upload set per 4K chunk, i.e. **2.0× the bytes (144.49 vs 72.29 GiB) and 2× the copy
 count** even though the PCIe link is being driven 57 % harder (5.53 vs 3.52 GiB/s). With `NCX_PP_STAGE=64` the
 layout leaves room for `S=4`, so the expert set crosses once and traffic drops to a **quarter** of the auto-grow
-arm. The same 967 hot slots and the same 33 % eviction appear in both arms — this is lost cross-chunk expert
-reuse, nothing else. Decode is unaffected (60.16 vs 60.22 tok/s), and 4K prefill is unaffected
+arm. Pool pressure is not the variable: across the base and auto-grow arms the hot-slot count and eviction rate are
+the same (967 hot slots, 33 % eviction) — what is lost is cross-chunk expert reuse, nothing else. Decode is
+unaffected (60.16 vs 60.22 tok/s), and 4K prefill is unaffected
 (545.1 → 551.7, +1.2 %, still `S=1` because a single chunk has nothing to batch).
 
-**On a 16 GB card the "spare borrowed pool headroom" is not free.** Our lead card reports ~295 MiB free after
-weights, expert pool and session carve; 64 extra staging slots are not spare there, they are borrowed from the
-super-batch, and the accounting that decides "spare" does not appear to know that `pp_lm` wants it.
+**On a 16 GB card the "spare borrowed pool headroom" is not free.** In the accepted config the lead card sits at
+**15.52 GiB of 16 GiB used** — same figure in every arm of the §9.4/§9.5 tables — so there is no meaningful slack left
+for 64 extra staging slots. "Spare" here means borrowed from the super-batch, and the accounting that decides "spare"
+does not appear to know that `pp_lm` wants it.
 
 **Three ways you might take this, in order of how little it would ask of you:**
 
-1. **Cap the auto-grow by super-batch headroom** rather than by pool spare alone — e.g. grow only while
-   `pp_lm` can still host the current `n_tokens` at `S ≥ 2`, and stop growing when the next slot would break
+1. **Cap the auto-grow by super-batch headroom** rather than by pool spare alone — e.g. grow only while the
+   super-batch can still host the current `n_tokens` at `S ≥ 2`, and stop growing when the next slot would break
    the largest pending super-batch. That keeps the win you measured (which we cannot reproduce here, see below)
    without the cliff.
 2. **Grow only when it is likely to pay**: `S == 1` prefill calls are where more staging slots help; the
@@ -56,9 +60,10 @@ change — only the auto-grow was isolated, by the env flip on one binary. Every
 behaviour.
 
 Happy to re-run this on whatever base you push, including with a `pp_lm`-aware cap, on the same box and the same
-corpus so the numbers are directly comparable. If it is useful, I can share the arm scripts (container build +
+corpus so the numbers are directly comparable — we see the branch is currently conflicting against `main`, so no
+rush on our side. If it is useful, I can share the arm scripts (container build +
 `ncx bench` corpus + greedy parity gate) as a standalone kit.
 
-For reference the whole investigation lives in our arm results:
-`results/docker-b0/bench-b0.json`, `results/docker-b0-stage64/bench-b0-stage64.json` and
-`results/docker-b0-stage64-full/` (full-corpus re-run of the pinned arm).
+For reference, the whole investigation (arm table, `[pp-pool]` traces, noise floor) is §9.5–§9.6 of our build log,
+and the raw artifacts are `~/strata-baseline/results/{docker-base,docker-b0,docker-b0-stage64,docker-b0-stage64-full}/`
+on the rig.
