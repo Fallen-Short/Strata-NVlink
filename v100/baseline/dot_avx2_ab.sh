@@ -1,0 +1,114 @@
+#!/usr/bin/env bash
+# dot_avx2_ab.sh - CPU-side A/B of PR #11236's AVX2 dot slice (IQ2_XS / IQ2_XXS / IQ1_S / IQ1_M x Q8_K).
+#
+# Why this is cheap: the kernels live in one translation unit (engine/src/quant/x86/dot_avx2.cpp), the engine
+# reaches them through the CPU expert-pool path (engine/include/strata/kernels/cpu/pool_quant.hpp:55 ->
+# sq::checked_dot_kernel), and Batch 0-3 never touch that file - so this measures on the host CPU with no GPU,
+# no docker build, and no serving-container outage. Control = the unpatched tree (plain kernels only), subject =
+# the tree with v100/patches/pr11236-dotavx2-only.patch, where plain and _opt live side by side in one binary.
+#
+# Protocol mirrors engine/tests/clean_p2/run_dot_bench.sh: one core via taskset, old/new interleaved and
+# order-alternated per pair, median over pairs, -ffp-contract=off.
+#
+# usage: ~/v100/baseline/dot_avx2_ab.sh          # ~2 min
+# env:   STRATA (upstream clone, default ~/Strata)  BASE_REF (default b931c3063)  SLICE  WORK  CPU
+#        PAIRS=7  NB=8  NT=8  CHECK_ROWS=200000  REPS=7  ITERS=2000
+# Read:  the last table. `opt/plain` is the speedup the engine gets for that quant once the table entry is
+# upgraded; `ulp_bad` must be 0 or the PR's 0-ULP claim is false here.
+set -uo pipefail
+
+HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+STRATA="${STRATA:-$HOME/Strata}"
+BASE_REF="${BASE_REF:-b931c3063}"
+SLICE="${SLICE:-$HERE/../patches/pr11236-dotavx2-only.patch}"
+WORK="${WORK:-$HOME/dotab}"
+CPU="${CPU:-$(( $(nproc) > 3 ? $(nproc) - 3 : 0 ))}"
+PAIRS="${PAIRS:-7}"
+NB="${NB:-8}"; NT="${NT:-8}"; CHECK_ROWS="${CHECK_ROWS:-200000}"; REPS="${REPS:-7}"; ITERS="${ITERS:-2000}"
+FLAGS="-std=c++20 -O2 -mavx2 -mfma -mpopcnt -ffp-contract=off"
+
+die() { echo "dot_avx2_ab: $*" >&2; exit 1; }
+
+[ -d "$STRATA/.git" ] || die "no git clone at $STRATA (set STRATA=)"
+[ -f "$SLICE" ] || die "slice patch not found: $SLICE"
+command -v taskset >/dev/null || die "taskset missing (util-linux)"
+mkdir -p "$WORK"
+
+prep() {  # prep <variant>  -> prints source tree path
+  local v="$1" src="$WORK/src-$1"
+  rm -rf "$src"
+  git -C "$STRATA" worktree add -q --detach "$src" "$BASE_REF" \
+    || die "could not make a worktree of $STRATA at $BASE_REF (does that commit exist there?)"
+  if [ "$v" = new ]; then
+    git -C "$src" apply "$SLICE" || die "slice does not apply at $BASE_REF"
+    [ "$(git -C "$src" diff --name-only)" = "engine/src/quant/x86/dot_avx2.cpp" ] \
+      || die "slice touched more than dot_avx2.cpp: $(git -C "$src" diff --name-only | tr '\n' ' ')"
+  fi
+  echo "$src"
+}
+
+echo "building (old = plain-only control at $BASE_REF, new = + #11236 dot slice) ..."
+SRC_OLD="$(prep old)" || exit 1
+SRC_NEW="$(prep new)" || exit 1
+g++ $FLAGS -I"$SRC_OLD/engine/include" -I"$SRC_OLD/engine/src/quant" -DDOTAB_PLAIN_ONLY \
+    "$SRC_OLD/engine/src/quant/x86/dot_avx2.cpp" "$HERE/dot_avx2_ab.cpp" -o "$WORK/dotab_old" \
+  || { git -C "$STRATA" worktree remove -f "$SRC_OLD" 2>/dev/null; die "old build failed"; }
+g++ $FLAGS -I"$SRC_NEW/engine/include" -I"$SRC_NEW/engine/src/quant" \
+    "$SRC_NEW/engine/src/quant/x86/dot_avx2.cpp" "$HERE/dot_avx2_ab.cpp" -o "$WORK/dotab_new" \
+  || { git -C "$STRATA" worktree remove -f "$SRC_NEW" 2>/dev/null; die "new build failed (link error = the slice needs more of #11236 than dot_avx2.cpp)"; }
+
+rm -f "$WORK/old.txt" "$WORK/new.txt"
+echo "running $PAIRS interleaved pairs on core $CPU ..."
+for i in $(seq 1 "$PAIRS"); do
+  if [ $((i % 2)) = 1 ]; then
+    taskset -c "$CPU" "$WORK/dotab_old" "$NB" "$NT" 1 "$REPS" "$ITERS" >>"$WORK/old.txt"
+    taskset -c "$CPU" "$WORK/dotab_new" "$NB" "$NT" 1 "$REPS" "$ITERS" >>"$WORK/new.txt"
+  else
+    taskset -c "$CPU" "$WORK/dotab_new" "$NB" "$NT" 1 "$REPS" "$ITERS" >>"$WORK/new.txt"
+    taskset -c "$CPU" "$WORK/dotab_old" "$NB" "$NT" 1 "$REPS" "$ITERS" >>"$WORK/old.txt"
+  fi
+done
+
+# one full pass with the 0-ULP checks (slower, so single run)
+echo "0-ULP pass (check_rows=$CHECK_ROWS) ..."
+taskset -c "$CPU" "$WORK/dotab_new" "$NB" "$NT" "$CHECK_ROWS" 1 1 >"$WORK/ulp.txt"
+
+python3 - "$WORK" <<'PY'
+import re, statistics, sys, os
+work = sys.argv[1]
+pat = re.compile(r"^(\S+)\s+nb=\d+\s+n=\d+\s+(.*)$")
+def load(path, keys):
+    out = {}
+    for line in open(path):
+        m = pat.match(line.strip())
+        if not m:
+            continue
+        vals = {}
+        for tok in m.group(2).split():
+            if "=" in tok:
+                k, v = tok.split("=", 1)
+                try: vals[k] = float(v)
+                except ValueError: pass
+        for k in keys:
+            if k in vals:
+                out.setdefault(m.group(1), {}).setdefault(k, []).append(vals[k])
+    return {t: {k: statistics.median(v) for k, v in d.items()} for t, d in out.items()}
+
+old = load(os.path.join(work, "old.txt"), ["plain"])
+new = load(os.path.join(work, "new.txt"), ["plain", "opt", "x4perrow", "mtperrow"])
+ulp = load(os.path.join(work, "ulp.txt"), ["ulp_bad_opt", "ulp_bad_x4", "ulp_bad_mt"])
+
+print(f"\n{'type':8} {'plain old':>10} {'plain new':>10} {'opt new':>9} {'opt/plain':>10} {'x4/plain':>10} {'mt/plain':>10}   0-ULP bad (opt,x4,mt)")
+for t in new:
+    p_old = old.get(t, {}).get("plain"); p_new = new[t]["plain"]; opt = new[t]["opt"]
+    x4 = new[t]["x4perrow"]; mt = new[t]["mtperrow"]
+    u = ulp.get(t, {})
+    ctrl = "-" if not p_old else f"{p_old:10.1f}"
+    print(f"{t:8} {ctrl:>10} {p_new:10.1f} {opt:9.1f} {opt/p_new:9.2f}x {x4/p_new:9.2f}x {mt/p_new:9.2f}x    ({int(u.get('ulp_bad_opt',-1))},{int(u.get('ulp_bad_x4',-1))},{int(u.get('ulp_bad_mt',-1))})")
+print("\nns per call (per row for x4/mt). opt/plain > 1 is the win #11236's table upgrade would give the CPU expert path;")
+print("'plain old' vs 'plain new' should be within noise - if not, the patch perturbed the control kernels.")
+PY
+
+git -C "$STRATA" worktree remove -f "$SRC_OLD" 2>/dev/null
+git -C "$STRATA" worktree remove -f "$SRC_NEW" 2>/dev/null
+echo "raw: $WORK/{old.txt,new.txt,ulp.txt}"
