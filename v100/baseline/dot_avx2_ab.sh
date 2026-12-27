@@ -52,12 +52,13 @@ echo "building (old = plain-only control at $BASE_REF, new = + #11236 dot slice)
 SRC_OLD="$(prep old)" || exit 1
 SRC_NEW="$(prep new)" || exit 1
 
-# dot_avx2.cpp is not self-sufficient (it calls strata::quant::caps() and friends), so pull in the whole
-# engine/src/quant/*.cpp set - still seconds, and identical on both sides, which is all an A/B needs.
+# dot_avx2.cpp is not self-sufficient (it calls strata::quant::caps(), and quant/*.cpp pulls in sk_dispatch
+# which needs the x86 SK kernels), so compile the whole CPU quant layer: engine/src/quant/*.cpp plus
+# engine/src/quant/x86/*.cpp. Still seconds, and identical on both sides, which is all an A/B needs.
 build() {  # build <variant> <extra flags>
   local v="$1" extra="$2" src="$WORK/src-$1"
-  local srcs=("$src/engine/src/quant/x86/dot_avx2.cpp")
-  while IFS= read -r f; do srcs+=("$f"); done < <(ls "$src"/engine/src/quant/*.cpp)
+  local srcs=()
+  while IFS= read -r f; do srcs+=("$f"); done < <(ls "$src"/engine/src/quant/*.cpp "$src"/engine/src/quant/x86/*.cpp)
   g++ $FLAGS $extra -I"$src/engine/include" -I"$src/engine/src/quant" "${srcs[@]}" "$HERE/dot_avx2_ab.cpp" -o "$WORK/dotab_$v" \
     || { echo "dot_avx2_ab: $v build failed (link errors above = the slice needs more of #11236 than dot_avx2.cpp)" >&2; git -C "$STRATA" worktree remove -f "$src" 2>/dev/null; return 1; }
 }
