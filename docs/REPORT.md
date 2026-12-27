@@ -1344,9 +1344,11 @@ Findings:
   cross-binary absolute timings are not meaningful on this rig — only within-binary opt-vs-plain ratios are.
 - **Verdict: do not adopt.** The path it speeds up is the CPU expert pool, and our accepted serving regime (§9.4/§9.5
   policy) keeps experts GPU-resident, so the win would never be executed. It stays packaged
-  (`pr11236-dotavx2-only.patch` + `dot_avx2_ab.sh`) as a verified option for any future CPU-experts config — where the
-  table entry for IQ1_M would want a guard, and where the upstream post is worth making (measured 0-ULP confirmation +
-  AVX2 timings + the IQ1_M regression) — see §10's rule that no upstream post goes out without user approval.
+  (`pr11236-dotavx2-only.patch` + `dot_avx2_ab.sh`) as a verified option for any future CPU-experts config, where the
+  IQ1_M table entry would want a guard. **Posted upstream** with user approval, as a comment on the PR: the 0-ULP
+  confirmation, this timing table, the IQ1_M regression, and the `_mt_avx2` output-contract nit that cost us a wrong
+  first run — <https://github.com/Niko1221/Strata/pull/11236#issuecomment-8121972768>
+  (`upstream/DRAFT-11236-dotavx2-verification.md`, tracked in `upstream/STATUS.md`).
 
 Batch 4 therefore closes with: 2 HIP PRs and 2 wrong-arch PRs unreachable, 1 parked on rebase cost (#8124), 1 not our
 model family (#11004), and 1 measured CPU-only win that our config cannot use (#11236 slice). No new accepted patch, no
