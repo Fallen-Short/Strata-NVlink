@@ -37,6 +37,7 @@ mkdir -p "$WORK"
 prep() {  # prep <variant>  -> prints source tree path
   local v="$1" src="$WORK/src-$1"
   rm -rf "$src"
+  git -C "$STRATA" worktree prune
   git -C "$STRATA" worktree add -q --detach "$src" "$BASE_REF" \
     || die "could not make a worktree of $STRATA at $BASE_REF (does that commit exist there?)"
   if [ "$v" = new ]; then
@@ -50,12 +51,18 @@ prep() {  # prep <variant>  -> prints source tree path
 echo "building (old = plain-only control at $BASE_REF, new = + #11236 dot slice) ..."
 SRC_OLD="$(prep old)" || exit 1
 SRC_NEW="$(prep new)" || exit 1
-g++ $FLAGS -I"$SRC_OLD/engine/include" -I"$SRC_OLD/engine/src/quant" -DDOTAB_PLAIN_ONLY \
-    "$SRC_OLD/engine/src/quant/x86/dot_avx2.cpp" "$HERE/dot_avx2_ab.cpp" -o "$WORK/dotab_old" \
-  || { git -C "$STRATA" worktree remove -f "$SRC_OLD" 2>/dev/null; die "old build failed"; }
-g++ $FLAGS -I"$SRC_NEW/engine/include" -I"$SRC_NEW/engine/src/quant" \
-    "$SRC_NEW/engine/src/quant/x86/dot_avx2.cpp" "$HERE/dot_avx2_ab.cpp" -o "$WORK/dotab_new" \
-  || { git -C "$STRATA" worktree remove -f "$SRC_NEW" 2>/dev/null; die "new build failed (link error = the slice needs more of #11236 than dot_avx2.cpp)"; }
+
+# dot_avx2.cpp is not self-sufficient (it calls strata::quant::caps() and friends), so pull in the whole
+# engine/src/quant/*.cpp set - still seconds, and identical on both sides, which is all an A/B needs.
+build() {  # build <variant> <extra flags>
+  local v="$1" extra="$2" src="$WORK/src-$1"
+  local srcs=("$src/engine/src/quant/x86/dot_avx2.cpp")
+  while IFS= read -r f; do srcs+=("$f"); done < <(ls "$src"/engine/src/quant/*.cpp)
+  g++ $FLAGS $extra -I"$src/engine/include" -I"$src/engine/src/quant" "${srcs[@]}" "$HERE/dot_avx2_ab.cpp" -o "$WORK/dotab_$v" \
+    || { echo "dot_avx2_ab: $v build failed (link errors above = the slice needs more of #11236 than dot_avx2.cpp)" >&2; git -C "$STRATA" worktree remove -f "$src" 2>/dev/null; return 1; }
+}
+build old -DDOTAB_PLAIN_ONLY || exit 1
+build new || { git -C "$STRATA" worktree remove -f "$SRC_OLD" 2>/dev/null; exit 1; }
 
 rm -f "$WORK/old.txt" "$WORK/new.txt"
 echo "running $PAIRS interleaved pairs on core $CPU ..."
@@ -109,6 +116,6 @@ print("\nns per call (per row for x4/mt). opt/plain > 1 is the win #11236's tabl
 print("'plain old' vs 'plain new' should be within noise - if not, the patch perturbed the control kernels.")
 PY
 
-git -C "$STRATA" worktree remove -f "$SRC_OLD" 2>/dev/null
-git -C "$STRATA" worktree remove -f "$SRC_NEW" 2>/dev/null
+git -C "$STRATA" worktree remove -f "$WORK/src-old" 2>/dev/null
+git -C "$STRATA" worktree remove -f "$WORK/src-new" 2>/dev/null
 echo "raw: $WORK/{old.txt,new.txt,ulp.txt}"
