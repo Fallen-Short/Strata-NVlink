@@ -128,6 +128,10 @@ mapfile -t ARM_ROWS < <(grep -vE '^\s*(#|$)' "$ARMS")
 NAMES=(); BINS=(); AFLAGS=(); AENVS=()
 for row in "${ARM_ROWS[@]}"; do
   IFS=$'\t' read -r n b f e <<<"$row"
+  # A space-separated table silently collapses into the name column, leaving the binary/image tag empty
+  # and handing docker a prefix with no tag ("invalid reference format") that would otherwise only show
+  # up as empty artifacts plus a "clean" gate.
+  [ -n "$b" ] || die "arm row '$row' has no binary/image-tag column. The arm table is TAB-separated: name<TAB>binary-or-tag<TAB>extra flags<TAB>extra env (see arms.example.tsv)"
   NAMES+=("$n"); BINS+=("$b"); AFLAGS+=("${f:-}"); AENVS+=("${e:-}")
 done
 [ "${#NAMES[@]}" -ge 1 ] || die "arm table $ARMS has no rows"
@@ -139,13 +143,16 @@ while [ "$i" -lt "${#BINS[@]}" ]; do
     case "$img" in */*|*:* ) ;; *) img="${DOCKER_IMAGE}${img}";; esac
     BINS[$i]="$img"
     echo "arm ${NAMES[$i]}: docker run --rm $img"
-    probe="$(docker run --rm $DOCKER_EXTRA "$img" --version 2>&1 | head -1)"
+    probe_out="$(docker run --rm $DOCKER_EXTRA "$img" --version 2>&1)"; probe_rc=$?
+    probe="${probe_out%%$'\n'*}"
   else
     [ -x "$img" ] || die "arm ${NAMES[$i]}: binary not executable: $img"
     echo "arm ${NAMES[$i]}: $img"
-    probe="$("$img" --version 2>&1 | head -1)"
+    probe_out="$("$img" --version 2>&1)"; probe_rc=$?
+    probe="${probe_out%%$'\n'*}"
   fi
   echo "     -> $probe"
+  [ "$probe_rc" = 0 ] || die "arm ${NAMES[$i]}: cannot run '$img' (rc=$probe_rc): $probe_out"
   i=$((i + 1))
 done
 

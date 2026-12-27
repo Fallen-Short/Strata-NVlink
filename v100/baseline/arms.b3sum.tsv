@@ -19,5 +19,5 @@
 # order). Quantify it with greedy_divergence.py before deciding; the author measured 97.89 % top-1, KLD 2.58e-03.
 #
 # name      binary(tag)  extra pack flags  extra env
-pp_b1       b1           --peer-pool       NCX_PP_STAGE=64
-pp_b3sum    b3sum        --peer-pool       NCX_PP_STAGE=64 NCX_PEER_SUM=1
+pp_b1	b1	--peer-pool	NCX_PP_STAGE=64
+pp_b3sum	b3sum	--peer-pool	NCX_PEER_SUM=1

@@ -124,6 +124,16 @@ def collect(results: str) -> dict:
     return data
 
 
+def parity_cell(got, ref_sha, arm, ref, suffix):
+    """Parity cell. Never report IDENTICAL when one side has no data - two empty
+    artifacts are equal only as strings, and an empty run is not a parity result."""
+    if arm == ref:
+        return "REF"
+    if not got or not ref_sha:
+        return "n/a (no data)"
+    return "IDENTICAL" if got == ref_sha else f"**DIFFERS**{suffix}"
+
+
 def pct(new, ref):
     if not isinstance(new, (int, float)) or not isinstance(ref, (int, float)) or not ref:
         return "-"
@@ -170,10 +180,9 @@ def main() -> int:
             pct(d["kbench_mean_us"], R["kbench_mean_us"]) if d["kbench_mean_us"] and R["kbench_mean_us"] else "-",
             f"{d['hit']:.3f}" if d["hit"] is not None else "-",
             f"{d['vram']:.1f}" if d["vram"] is not None else "-",
-            "REF" if arm == ref else ("IDENTICAL" if d["greedy_sha"] == R["greedy_sha"] else
-                                      ("n/a" if not d["greedy_sha"] else "**DIFFERS**")),
-            "REF" if arm == ref else ("IDENTICAL" if d["golden_sha"] == R["golden_sha"] else
-                                      ("n/a" if not d["golden_sha"] else f"**DIFFERS** ({d['golden_files']} files)")),
+            parity_cell(d["greedy_sha"], R["greedy_sha"], arm, ref, ""),
+            parity_cell(d["golden_sha"], R["golden_sha"], arm, ref,
+                        f" ({d['golden_files']} files)"),
         ]
         print("| " + " | ".join(row) + " |")
 
@@ -182,6 +191,10 @@ def main() -> int:
         if arm == ref:
             continue
         notes = []
+        if not d["prefill"] and d["decode"] is None:
+            notes.append("**NO DATA** - no bench.json parsed for this arm: nothing was measured, so no "
+                         "gate can be read here. Check the rc lines above (a TAB-separated arm table that "
+                         "uses spaces instead of tabs reaches docker with an empty image tag).")
         if d["greedy_sha"] and d["greedy_sha"] != R["greedy_sha"]:
             notes.append("greedy continuations DIFFER from the reference - acceptable only for a PR that does not claim bit-exactness")
         if d["golden_sha"] and d["golden_sha"] != R["golden_sha"]:
