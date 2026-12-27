@@ -49,6 +49,8 @@ long-prompt number is a result.
 | `v100/series/` | the same content as `git am`-able commits + `PROVENANCE.md` (sha256s, upstream merge status, re-check commands) + `apply_series.sh` |
 | `v100/baseline/` | container build/run (`docker/`), benchmark arms (`first_bench.sh`, `bench.sh`, `decode_curve.sh`, `crossover_sweep.sh`), correctness gate (`quality_gate.sh`), serve-side A/B (`hc_serve_ab.sh`, `probe_boot.sh`) |
 | `upstream/` | item 3: draft posts and the upstream-tracking status table |
+| [`BASE`](BASE) | the one upstream commit every number in this repo was measured against — machine-readable, one line |
+| `v100/check_base.sh` | "can a newer upstream commit host our patch stack?" — the drift ladder, cheapest step first |
 | [`CREDITS.md`](CREDITS.md) | who actually wrote the code behind every number here — all 14 PR authors, per PR |
 
 ## Reproduce
@@ -85,6 +87,53 @@ Read `v100/baseline/README.md` before running anything — it explains the arm/l
    card cannot host the session carve (4,203 `ptxas info` lines vs 0 was a log artifact, not a result).
 5. **Repeated-control A/B is the only honest serve harness**: per-request decode swings 64–113 tok/s in one arm
    from draft-acceptance noise, so anything under ±2 % on served throughput is unreadable (§9.12).
+
+## How we track upstream (upstream moves daily; our patches do not survive for free)
+
+A GitHub fork is the wrong shape for this problem: our value is a **patch stack that has to be re-proved on each
+base**, not a branch of the engine. So the pin is data, not git topology — [`BASE`](BASE) holds the sha, everything
+derives from it:
+
+```
+main                     ← our kit (scripts, docs, patches). Independent history, never rebased.
+v100/series/              ← the canonical patch stack, as `git am` commits, cut against BASE
+```
+
+When upstream moves you do **not** update anything. You re-apply and re-prove on the new base, and `BASE` moves
+only if the proof passes:
+
+```bash
+cd v100 && ./check_base.sh --ref origin/main      # step 1 runs here, in seconds, no GPU, no images
+```
+
+| step | cost | catches | who runs it |
+|---|---|---|---|
+| 1 `apply` (`git am` into a throwaway worktree) | seconds, no GPU | **context drift** — a hunk no longer lands; fails fast, never half-applies | `check_base.sh` |
+| 2 `unit` (`nc_unit_test` for sm_70) | ~5 min, GPU box | numeric regressions upstream shipped | printed for the box (`--units` where `nvcc`+`cmake` exist) |
+| 3 build (`docker_build.sh --label chk-<shad> --ref <sha> --patches all --smoke`) | ~6 min | toolchain / API drift | printed for the box |
+| 4 **parity** (`quality_gate.sh` vs the accepted image) | ~5 min | **semantic drift that compiles — the only dangerous kind** | printed for the box |
+| 5 bench (`first_bench.sh`, `NCX_PP_STAGE=64`) | ~8 min | perf regressions, ±1.8 % resolution | printed for the box |
+
+Rules that make this survivable:
+
+1. **Never let step 1 substitute for step 4.** A series that still applies on a new base is the exact shape of a
+   silent behaviour change; parity is mandatory before `BASE` moves.
+2. **Track the 6 PRs we depend on with `gh`, not with fetches** — `upstream/STATUS.md` has the loop. When one
+   merges, its patch **leaves** `series/` and the series is re-exported; a stale patch that "still applies" is how
+   you ship a double-applied change.
+3. `apply_series.sh` refuses a dirty checkout or a base mismatch, and `PROVENANCE.md` records sha256 + upstream
+   state, so "which patches does this binary contain?" is always answerable.
+4. `git remote add upstream` is set (`Niko1221/Strata`) for provenance and diffs. We deliberately **do not** fetch
+   upstream into this repo's object store by default — it is 447 MB of engine history we only need on the box.
+5. Log every rehearsal in [`v100/series/DRIFT-LOG.md`](v100/series/DRIFT-LOG.md). As of 2026-12-27 the upstream tip
+   (`464a7bde8`, 138 commits past our pin) already **rejects** our Batch 0 commit at
+   `ncx_arch.hpp:380` / `ncx_main.cu:223` / `ncx_serve.inc:777` — expected, not alarming, but it is why Batch 0
+   should be re-exported per-PR so a failure names the PR instead of the batch.
+
+If a fork is wanted on GitHub, the useful shape is: `main` = kit (default branch, honest), plus a pushed
+`patch-stack-<shad>` branch opened as a **draft PR upstream**, which turns "did today's release break our stack?"
+into a conflict GitHub reports for us. Until that exists, `check_base.sh --ref origin/main` is the same signal
+run locally.
 
 ## Repo vs live copies
 

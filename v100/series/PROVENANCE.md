@@ -73,3 +73,6 @@ git -C Strata fetch --quiet origin && git -C Strata log --oneline b931c3063..ori
 
 If a PR merges, the correct move is: drop that patch, re-export the series, rebuild, and re-run
 `baseline/quality_gate.sh` against the old image — not to edit the old patches.
+
+For testing a *new base* instead of the merged-PR case, use `../check_base.sh --ref <ref>` and record the run in
+[`DRIFT-LOG.md`](DRIFT-LOG.md).
