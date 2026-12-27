@@ -27,10 +27,23 @@ commit + three Batch 1 commits, which made a drift failure say "Batch 0 broke" i
 | `0012` | #11306 | `55bacfdcc` | sm_70 FP16 WMMA grouped expert kernels | `95aff3765805` | clean |
 | `0013` | #11307 | `10c9945f9` | sm_70 GDP prompt-scan kernels | `c00f2d0edf56` | clean |
 | `0014` | #11308 | `526cc5e06` | sm_70 FP16 WMMA attention / indexer / top-k prefill | `ff3c48f373f5` | clean |
+| `batch3/peersum/0001` | #11172 | `d94e9da1e` | `NCX_PEER_SUM=1` — peer folds its expert rows into one row per token (≈10× less return traffic); **not bit-identical by design** | `79a094da4bba` | clean on top of `0001..0014`; exactly one `peer->dispatch(` call site to update |
 | `batch2/0001` | #11085 | `0f5239c69` | `STRATA_HC_FAST` hyper-connection read (opt-in, no serve gain) | `19b436ab2f490406b99f221212af718716a37f94baad2c405152307c482c1a6b` | clean; **not a prefix** of the above |
 
 Branches kept in the local clone for reference: `batch0-perpr-b931c3063` (the 14 commits above),
-`batch-series-b931c3063` (the old 4-commit export), `batch2-hc-b931c3063` (base + Batch 2 only). None checked out.
+`batch-series-b931c3063` (the old 4-commit export), `batch2-hc-b931c3063` (base + Batch 2 only),
+`batch3-peersum-b931c3063` (= the 14 + #11172; **Batch 3 arms sit on top of `b1`, not on plain base**). None checked out.
+
+### `batch3/peerpp/` is empty on purpose — #10548 needs code that post-dates `BASE`
+
+`NCX_PEER_PP=1` (#10548) super-batches prefill on peer-pool rigs, which is exactly our `--peer-pool` weakness
+(§9.1: −16…−38 % prefill). It does not apply at our pin — 8 conflict hunks in `ncx_main.cu` + `ncx_serve.inc`
+(`git apply -3`; note `git apply --check -3` reported clean, so never trust the check alone). The reason is a
+hard dependency, not context drift: it calls `ncx::next_serve_prefill_chunk(...)` and reads `NCX_SERVE_SUPER`, and
+neither exists at `b931c3063` (`git grep -c` = 0 hits at the pin, 5 and 2 at `origin/main`, present in v0.2.44),
+arrived with `0cf920432 ncx: NVIDIA CUDA Stage 1 & 2 optimizations (P03, P06-P10, P13, P15, P17, P20, P22)`.
+Re-exporting it here would mean writing upstream's serve-super plumbing ourselves, so it waits for `BASE` to move
+(see `TESTED-RELEASES.md`). Full triage of all five Batch 3 candidates: §9.13.
 
 **Equivalence proof, not a claim:** the per-PR series was rebuilt from `../patches/pr<N>.patch` (`git apply -3` +
 `git commit`, four conflicts resolved by hand), then `git diff --quiet 485ffa530 HEAD` (the old cumulative Batch 0
@@ -65,6 +78,7 @@ tree**. `git am batch0-batch1/*.patch` into a fresh detached worktree at `b931c3
 | `b0` | `batch0-batch1/0001..0011` | must serve with `NCX_PP_STAGE=64` |
 | **`b1`** | `batch0-batch1/0001..0014` | **the accepted arm** (report §9.6/§9.7) |
 | `hc` | `batch2/0001` on **plain base** | *not a prefix of the other series*; build it from a base checkout |
+| `b3sum` | `batch0-batch1/0001..0014` + `batch3/peersum/0001` | build with `docker_build.sh --label b3sum --patches all --extra-patch …/peersum/0001-*.patch`; serve/bench with `--peer-pool NCX_PEER_SUM=1 NCX_PP_STAGE=64` |
 
 Build with the image builder (box: `~/v100`):
 `~/v100/baseline/docker/docker_build.sh --label b1 --patches all` (it applies

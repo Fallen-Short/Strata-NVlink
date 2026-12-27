@@ -1,0 +1,23 @@
+# Batch 3 arm file - PR #11172 (NCX_PEER_SUM=1) against the accepted Batch 0+1 arm.
+# Run from the box (bench.sh docker mode; DOCKER_IMAGE holds the registry prefix):
+#
+#   DOCKER_IMAGE=strata-exp: ~/v100/baseline/bench.sh --label b3sum \
+#       --pack /data/NemoChonk-Nano-95B/NemoChonk-Nano-95B-A7B-Ultra.strata \
+#       --arms ~/v100/baseline/arms.b3sum.tsv --peer-device 1 \
+#       --sizes 8192,16384,24576 --ctx 32768 --rounds 3
+#
+# The first arm is the reference, so every % delta in summary.py is "what the flag bought".
+# Both arms need --peer-pool because #11172 only changes the peer transport path, and on 2x16 GB with the Ultra
+# pack (--peer-pool) is the only peer mode that can engage at all (report 9.1: --peer-device / --peer-staged
+# demand all 42.21 GiB of experts resident across both cards and refuse here).
+# NCX_PP_STAGE=64 is mandatory on both arms: it is part of the accepted config (report 9.4/#10671).
+#
+# Expectation from the code: the peer return path sends 1 weighted row per token instead of 10 pair rows
+# (ny = T*(sum?1:10)*768*4), so prefill should gain if peer return traffic was the loss; decode is T<=8 and takes
+# the direct mailbox path, which use_sum(T) deliberately excludes, so decode must not move.
+# Greedy parity WILL differ on the prefill-heavy prompts - #11172 is explicitly not bit-identical (accumulation
+# order). Quantify it with greedy_divergence.py before deciding; the author measured 97.89 % top-1, KLD 2.58e-03.
+#
+# name      binary(tag)  extra pack flags  extra env
+pp_b1       b1           --peer-pool       NCX_PP_STAGE=64
+pp_b3sum    b3sum        --peer-pool       NCX_PP_STAGE=64 NCX_PEER_SUM=1

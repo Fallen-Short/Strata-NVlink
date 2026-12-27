@@ -1147,3 +1147,74 @@ anything under ~2 %. Batch 2 stays env-only here (`STRATA_HC_FAST`, `STRATA_HC_G
 `STRATA_PEER_HOT`) until a paired-interleave design is scheduled. To resolve a 1.8 % effect you would need interleaved paired arms
 (`0 1 0 1 0 1`), >= 10 requests per arm at >= 2048 tokens, and a paired-difference statistic — about 25–30 min of
 chat downtime, which is why that is a deliberate decision rather than a default.
+
+### 9.13 Batch 3 triage — what can actually be measured at `BASE`, and what #10548 secretly needs
+
+Decision behind this section: keep working the patch stack at the pinned base (v0.2.41) rather than chasing newer
+releases, so every Batch 3 candidate was triaged **against `b931c3063` + the accepted 14-commit series**, not
+against upstream `main`. Inputs are `v100/patches/pr<N>.patch`; the branch `batch0-perpr-b931c3063` is the base.
+
+| PR | applies on the accepted series | verdict | evidence |
+|---|---|---|---|
+| **#11172** `NCX_PEER_SUM=1` | **yes, clean** | **measure now** | `git apply -3` clean; exactly one `peer->dispatch(` call site in our tree (`ncx_main.cu:4840`) and the patch updates it; HIP stub updated |
+| #10548 `NCX_PEER_PP=1` | **no** | **parked: needs code that post-dates `BASE`** | 8 conflict hunks in `ncx_main.cu` + `ncx_serve.inc`; it builds on serve-super-batch plumbing absent from v0.2.41 (below) |
+| #10635 `--prefill-pipeline 1` | clean | parked: topology says no | needs P2P layer split + fixed KV, 8K decode **−7.1 %**, and the 2.82–3.13× headline needs **4 cards**; incompatible with GDP WY diagnostics we rely on |
+| #11316 session v3 | clean | parked: inert on our topology | all new identifiers are defined inside the patch (self-contained), but it is the **layer-split** save/restore path; we run `--peer-pool`, and v3 files cannot be read by older builds |
+| #10694 `--layer-split K` | clean on our tree, **CONFLICTING upstream** | skip | `dirty`, 12 files, refuses `--peer-device/--peer-auto/--vision`, measured only on 2× A5000, 2K prompts get slower |
+
+**Why #10548 is not a "small conflict".** Its `pp_begin` rewrite calls `ncx::next_serve_prefill_chunk(...)` and
+reads `NCX_SERVE_SUPER`. Those do not exist at our pin:
+
+```
+next_serve_prefill_chunk   b931c3063 = 0 hits   origin/main = 5 hits   v0.2.44 = present
+NCX_SERVE_SUPER            b931c3063 = 0 hits   origin/main = 2 hits
+```
+
+and they arrived with `0cf920432 ncx: NVIDIA CUDA Stage 1 & 2 optimizations (P03, P06-P10, P13, P15, P17, P20, P22)`.
+So the PR sits on top of a post-v0.2.41 serve-path restructure: hand-merging it would mean **inventing that
+plumbing ourselves**, which is exactly the kind of engine logic we do not want to own in a patch kit. It goes on
+the list to re-test once `BASE` moves (TESTED-RELEASES.md), not before.
+
+**Why #11172 is the right Batch 3 experiment here.** It changes only the peer return path: instead of shipping
+`T*10` pair rows back, the peer card folds its own experts into one row per token (`k_peer_sum`) and the primary
+adds the local rows (`k_combine_peer_sum`). The transfer size collapses by ~10×:
+
+```
+const size_t ny = (size_t)T * (sum ? 1 : 10) * 768 * 4;      // 1 MiB-class instead of 10 MiB-class per chunk
+```
+
+which is aimed squarely at the one weakness `--peer-pool` showed us: §9.1 measured peer-pool as
+**+16 % decode and 14 GiB less RAM but −16…−38 % prefill**, and §9.9/§9.10 found the same prefill penalty on long
+super-batches (4.36 s → 2.27 s style swings). Two properties make it cheap to judge:
+
+- `bool use_sum(int T) const { return sum_ && T > kDirectMaxT; }` with `kDirectMaxT = 8`, so **decode keeps the
+  direct mailbox path unchanged** — decode must not move, and any decode delta is noise or a bug.
+- our rig is the missing hardware the PR author never had: `p2p_` true over SXM2 NVLink, real `cudaMemcpyPeerAsync`
+  (the author's evidence came from a PCIe link, and the earlier PR discussion notes the P2P branch had never run
+  where peer access was real).
+
+Cost of being wrong: it is **not bit-identical by design** — summation order changes, author measured 97.89 %
+top-1 / KLD 2.58e-03. So the verdict needs the throughput delta *and* a divergence measurement, not just a
+parity pass/fail.
+
+**Arms and how to run them** (`series/batch3/peersum/0001`, `baseline/arms.b3sum.tsv`, `baseline/docker_build.sh --extra-patch`):
+
+```bash
+~/v100/baseline/docker/docker_build.sh --label b3sum --patches all \
+    --extra-patch ~/v100/series/batch3/peersum/0001-*.patch --smoke
+DOCKER_IMAGE=strata-exp: ~/v100/baseline/bench.sh --label b3sum \
+    --pack /data/NemoChonk-Nano-95B/NemoChonk-Nano-95B-A7B-Ultra.strata \
+    --arms ~/v100/baseline/arms.b3sum.tsv --peer-device 1 --sizes 8192,16384,24576 --ctx 32768 --rounds 3
+./greedy_divergence.py results/docker-b3sum/pp_b1/r1/greedy.txt results/docker-b3sum/pp_b3sum/r1/greedy.txt
+```
+
+Reference arm is `b1` + `--peer-pool` + `NCX_PP_STAGE=64`, so every delta in `summary.py` is what the flag bought.
+Sizes stop at 24576 because `--ctx 32768` leaves no room for the generated tail at 32K; the 64K leg would need a
+separate ctx-65536 run and is not free.
+
+**Decision rule agreed before measuring** (so the number cannot choose the rule afterwards):
+adopt `NCX_PEER_SUM=1` for the peer-pool arm only if (1) prefill at ≥2 of 3 sizes gains more than +5 % — well
+outside the ±1.8 % floor, (2) decode stays inside ±1.8 %, and (3) `greedy_divergence.py` shows divergence late in
+the continuations rather than at the first tokens, with the first divergences read and judged cosmetic. Otherwise
+the flag stays off, and §9.1's "chat depth → `--peer-pool`, long prefill → single-card pool" policy stands
+unchanged. Results go here as §9.14.

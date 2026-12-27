@@ -26,6 +26,7 @@ IMAGE_NAME="${IMAGE_NAME:-strata-exp}"
 LABEL="base"
 REF="b931c30634583e5db46bb8ef95433b13d588c249"
 PATCHES="none"
+EXTRA_PATCHES=()   # repeatable --extra-patch <file>: one-off PR probes (e.g. Batch 3) on top of --patches
 ARCH="70"
 PLATFORM=""
 BASE_IMAGE="nvidia/cuda:12.8.1-devel-ubuntu22.04"
@@ -58,6 +59,7 @@ while [ $# -gt 0 ]; do
     --base-image) BASE_IMAGE="$2"; shift 2;;
     --runtime-image) RUNTIME_IMAGE="$2"; shift 2;;
     --no-cache) NO_CACHE="--no-cache"; shift;;
+    --extra-patch) EXTRA_PATCHES+=("$2"); shift 2;;
     --smoke) SMOKE=1; shift;;
     --keep-context) KEEP_CTX=1; shift;;
     --list) docker images "$IMAGE_NAME" 2>/dev/null || echo "no $IMAGE_NAME images yet"; exit 0;;
@@ -106,6 +108,13 @@ if [ "$PATCHES" = batch1 ] || [ "$PATCHES" = all ]; then
   echo "applying Batch 1 (#11306 #11307 #11308)"
   for n in 11306 11307 11308; do apply_patch "$V100_DIR/patches/pr$n.patch"; done
   case "$APPLIED" in batch0) APPLIED="batch0+batch1";; *) APPLIED="batch1";; esac
+fi
+if [ ${#EXTRA_PATCHES[@]} -gt 0 ]; then
+  echo "applying ${#EXTRA_PATCHES[@]} extra patch(es)"
+  for f in "${EXTRA_PATCHES[@]}"; do
+    apply_patch "$f"
+    APPLIED="$APPLIED+$(basename "$f" .patch)"
+  done
 fi
 COMMIT="$(git -C "$WT" rev-parse HEAD)"
 PATCH_STAT="$(git -C "$WT" diff --shortstat)"

@@ -15,7 +15,7 @@ Source: `Niko1221/Strata` @ `b931c3063` (v0.2.41). Batch 0 of `../SM70_V100_NVLI
 | `files/` | the 14 modified files, same relative paths as the repo |
 | `patches/pr<N>.patch` | original upstream diff per PR (`gh pr diff <N>`) |
 | `batch0_cumulative.patch` | all 11 PRs combined against `b931c3063` (14 files, +179/−58) |
-| `series/` | the same content as **`git am`-able commits, one per PR** (`batch0-batch1/0001..0014`, `batch2/0001`), `PROVENANCE.md` (patch sha256s, the four hand-merge decisions, upstream merge status, re-check commands), `apply_series.sh` and `DRIFT-LOG.md` (per-release apply verdicts; see also `../TESTED-RELEASES.md`) — use these to bisect a regression by reverting one commit |
+| `series/` | the same content as **`git am`-able commits, one per PR** (`batch0-batch1/0001..0014`, `batch2/0001`, `batch3/peersum/0001` = #11172 on top of `b1`; `batch3/peerpp/` is empty — #10548 needs post-`BASE` plumbing, see `PROVENANCE.md`), `PROVENANCE.md` (patch sha256s, the four hand-merge decisions, upstream merge status, re-check commands), `apply_series.sh` and `DRIFT-LOG.md` (per-release apply verdicts; see also `../TESTED-RELEASES.md`) — use these to bisect a regression by reverting one commit |
 | `checkpoints/` | `BATCH01_CHECKPOINT.md` (parked eval-only arm: numbers, parity gate, reproduction) + `batch0-worktree-b931c3063.patch` | |
 | `install.sh` | copies `files/` into a Strata checkout, refuses on HEAD mismatch or dirty targets |
 | `../v100_worktree/` | the git worktree where the patches were applied (`git worktree remove ../v100_worktree` to drop) |
