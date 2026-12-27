@@ -130,17 +130,20 @@ def load(path, keys):
 
 old = load(os.path.join(work, "old.txt"), ["plain"])
 new = load(os.path.join(work, "new.txt"), ["plain", "opt", "x4perrow", "mtperrow"])
-ulp = load(os.path.join(work, "ulp.txt"), ["ulp_bad_opt", "ulp_bad_x4", "ulp_bad_mt"])
+ulp = load(os.path.join(work, "ulp.txt"), ["ulp_bad_opt", "ulp_bad_x4", "ulp_bad_mt", "nan_only_opt", "nan_only_x4", "nan_only_mt"])
 
-print(f"\n{'type':8} {'plain old':>10} {'plain new':>10} {'opt new':>9} {'opt/plain':>10} {'x4/plain':>10} {'mt/plain':>10}   0-ULP bad (opt,x4,mt)")
+print(f"\n{'type':8} {'plain old':>10} {'plain new':>10} {'drift':>7} {'opt new':>9} {'opt speedup':>12} {'x4 speedup':>11} {'mt speedup':>11}   ulp_bad / nan_only (opt,x4,mt)")
 for t in new:
     p_old = old.get(t, {}).get("plain"); p_new = new[t]["plain"]; opt = new[t]["opt"]
     x4 = new[t]["x4perrow"]; mt = new[t]["mtperrow"]
     u = ulp.get(t, {})
-    ctrl = "-" if not p_old else f"{p_old:10.1f}"
-    print(f"{t:8} {ctrl:>10} {p_new:10.1f} {opt:9.1f} {opt/p_new:9.2f}x {x4/p_new:9.2f}x {mt/p_new:9.2f}x    ({int(u.get('ulp_bad_opt',-1))},{int(u.get('ulp_bad_x4',-1))},{int(u.get('ulp_bad_mt',-1))})")
-print("\nns per call (per row for x4/mt). opt/plain > 1 is the win #11236's table upgrade would give the CPU expert path;")
-print("'plain old' vs 'plain new' should be within noise - if not, the patch perturbed the control kernels.")
+    drift = "-" if not p_old else f"{p_new/p_old:6.2f}x"
+    print(f"{t:8} {p_old if p_old else 0:>10.1f} {p_new:10.1f} {drift:>7} {opt:9.1f} {p_new/opt:11.2f}x {p_new/x4:10.2f}x {p_new/mt:10.2f}x   "
+          f"({int(u.get('ulp_bad_opt',-1))},{int(u.get('ulp_bad_x4',-1))},{int(u.get('ulp_bad_mt',-1))}) / "
+          f"({int(u.get('nan_only_opt',-1))},{int(u.get('nan_only_x4',-1))},{int(u.get('nan_only_mt',-1))})")
+print("\nns per call (per row for x4/mt); speedup > 1 means the upgraded table entry is faster for the CPU expert path.")
+print("'drift' is plain-new / plain-old: near 1.00 means the patch left the control kernels alone. ulp_bad counts")
+print("finite-result mismatches against the plain oracle; nan_only counts inputs where exactly one side blew up.")
 PY
 
 git -C "$STRATA" worktree remove -f "$WORK/src-old" 2>/dev/null

@@ -105,9 +105,19 @@ struct Rows {
     const uint8_t* row(int r) const { return w.data() + (size_t)r * row_bytes; }
 };
 
+// A NaN from a garbage scale half is not a disagreement: `s1 == s2` is false for NaN, so plain random bytes
+// make a correct kernel look wrong. Count three things instead: mismatches where both sides are finite (a real
+// 0-ULP break), cases where exactly one side is NaN/Inf (a real behavioural break), and both-NaN (expected).
+static int classify(float a, float b) {
+    const bool na = !std::isfinite(a), nb = !std::isfinite(b);
+    if (na && nb) return 0;
+    if (na != nb) return 1;
+    if (a == b && std::signbit(a) == std::signbit(b)) return 0;
+    return 2;
+}
 static double best_ns(int reps, int iters, const std::function<void()>& f) {
-    // one-thread, fixed-core timing lives in the .sh (taskset); here just best-of-K
     double best = 1e300;
+    // one-thread, fixed-core timing lives in the .sh (taskset); here just best-of-K
     for (int r = 0; r < reps; ++r) {
         auto t0 = std::chrono::steady_clock::now();
         for (int i = 0; i < iters; ++i) f();
@@ -140,7 +150,7 @@ int main(int argc, char** argv) {
 
 #ifndef DOTAB_PLAIN_ONLY
         // ---- 0-ULP checks on random blocks ----
-        long bad_1 = 0, bad_x4 = 0, bad_mt = 0;
+        long bad_1 = 0, bad_x4 = 0, bad_mt = 0, nan_1 = 0, nan_x4 = 0, nan_mt = 0;
         std::mt19937_64 rng(1234567ULL);
         for (long it = 0; it < check_rows; ++it) {
             // fresh blocks every iteration, so a kernel cannot memoise anything
@@ -149,13 +159,15 @@ int main(int argc, char** argv) {
             float s1 = 0, s2 = 0;
             t.plain(n, &s1, r.row(0), r.act(0));
             t.opt(n, &s2, r.row(0), r.act(0));
-            if (!(s1 == s2) || (std::signbit(s1) != std::signbit(s2))) ++bad_1;
+            const int c1 = classify(s1, s2);
+            if (c1 == 1) ++nan_1; else if (c1 == 2) ++bad_1;
             float o4[4] = {0, 0, 0, 0}, p4[4];
             t.x4(n, o4, r.w.data(), r.row_bytes, r.act(0));
             for (int k = 0; k < 4; ++k) {
                 p4[k] = 0;
                 t.plain(n, &p4[k], r.row(k), r.act(0));
-                if (!(o4[k] == p4[k]) || (std::signbit(o4[k]) != std::signbit(p4[k]))) ++bad_x4;
+                const int c4 = classify(o4[k], p4[k]);
+                if (c4 == 1) ++nan_x4; else if (c4 == 2) ++bad_x4;
             }
             float om[16], pm[16];
             const void* acts[16];
@@ -166,7 +178,8 @@ int main(int argc, char** argv) {
             for (int k = 0; k < nt; ++k) {
                 pm[k] = 0;
                 t.plain(n, &pm[k], r.row(0), r.act(k));
-                if (!(om[k] == pm[k]) || (std::signbit(om[k]) != std::signbit(pm[k]))) ++bad_mt;
+                const int cm = classify(om[k], pm[k]);
+                if (cm == 1) ++nan_mt; else if (cm == 2) ++bad_mt;
             }
         }
 
@@ -181,8 +194,8 @@ int main(int argc, char** argv) {
         float om[16];
         for (int k = 0; k < nt; ++k) { acts[k] = r.act(k); outs[k] = &om[k]; }
         double ns_mt = best_ns(reps, iters, [&] { t.mt(n, r.w.data(), r.row_bytes, acts, nt, outs, 0, nt, 1.0f); }) / (double)nt;
-        std::printf("%-8s nb=%d n=%d plain=%.1f opt=%.1f x4perrow=%.1f mtperrow=%.1f | ulp_bad_opt=%ld ulp_bad_x4=%ld ulp_bad_mt=%ld\n",
-                    t.name, nb, n, ns_plain, ns_opt, ns_x4, ns_mt, bad_1, bad_x4, bad_mt);
+        std::printf("%-8s nb=%d n=%d plain=%.1f opt=%.1f x4perrow=%.1f mtperrow=%.1f | ulp_bad_opt=%ld ulp_bad_x4=%ld ulp_bad_mt=%ld nan_only_opt=%ld nan_only_x4=%ld nan_only_mt=%ld\n",
+                    t.name, nb, n, ns_plain, ns_opt, ns_x4, ns_mt, bad_1, bad_x4, bad_mt, nan_1, nan_x4, nan_mt);
         if (sink == 12345.678f) std::printf("  (sink)\n");
 #endif
     }
