@@ -1277,3 +1277,79 @@ Artifacts: `~/strata-baseline/results/b3sum/{summary.json,<arm>/r1..3/}`, build 
 `~/strata-baseline/logs/docker-b3sum.log` (image `strata-exp:b3sum` + `strata-exp:b3sum-b931c3063`,
 `BUILD.json` → `patches=batch0+batch1+0001-Batch-3-PR-11172-…`, `arch=70`), A/B log
 `~/v100/logs/b3sum-ab.log`. ptxas spill lines 1061 vs 1059 for `b1` — the patch added kernels, not spills.
+
+### 9.15 Batch 4 triage — six of seven PRs are unreachable here, and the seventh is a real CPU win our serving regime does not use
+
+Method, as in §9.13: fetch each PR diff (`gh pr diff <N> > v100/patches/pr<N>.patch`), check applyability both with
+`git apply -3 --check` **and a real `git apply -3` in a scratch worktree** (the `--check`-says-clean / real-`-3`-conflicts
+divergence from §9.13 repeated here), then ask the question that actually decides adoption: *can the changed lines
+execute in our CUDA config?* — which means reading where each new line sits behind `#if defined(STRATA_USE_HIP)`-style
+guards, not just whether it compiles.
+
+| PR | what it is | `git apply -3` at `b931c3063` | reachable from our config? | verdict |
+|---|---|---|---|---|
+| #11204 | KV-tail experts preserved across session resets | clean (0 conflicts) | **no** — both switches (`STRATA_KV_TAIL_EXPERTS`, `STRATA_KV_TAIL_PRESERVE`) and every added line sit inside `#if defined(STRATA_USE_HIP) && !defined(_WIN32)` | not applicable (HIP) |
+| #10861 | HIP expert helpers (`hybrid.cmake`, `hip_compat/`, `hip_probe.cpp`) | clean (0 conflicts) | **no** — same reason | not applicable (HIP) |
+| #8124 | verify pipelining / overlap | **conflicts in 6 files** (`docs/SETTINGS.md`, `engine/CMakeLists.txt`, `core/mtp.cpp`, `core/verify.cpp`, `program/generate.cpp`, `settings-register.json`) | only after a rebase | still parked, as decided in §6 |
+| #11236 | dsv41 + `quant/x86/dot_avx2.cpp` + multi-GPU borrow/DMA | 1 conflict (`engine/src/dsv41/ds4_model.cu`) | **yes, but only on the CPU expert path** | slice taken and measured below |
+| #11014 | Qwen4-35B-A3B **NVFP4** / Blackwell | `gh pr diff` fails: HTTP 406 `The diff exceeded the maximum number of lines (20000)` (`PullRequest.diff too_large`) | no (different arch/model family) | out of scope; note the fetch limit for future triage |
+| #10492 | Pascal (sm_61) bring-up | 1 conflict (`ncx/ncx_serve.inc`) | no — sm_61 | out of scope |
+| #11004 | glimmer Volta tensor-core decode + cuBLAS prompt path | **conflicts in 2 files** (`glimmer_engine.cu`, `glimmer_model.hpp`) | no — glimmer is not a family we run | not adopted, but see the note below |
+
+Two things worth keeping from the rejected rows. #11004's title is itself a measurement — *"V100 16 GB: code 12.6 →
+86 tok/s"* — i.e. upstream found the Volta tensor-core decode win in the glimmer engine (`glimmer_volta_tc.{cu,hpp}`,
+opt-out `GLIMMER_VOLTA_TC=0`) at the same time #10842 took it away from nemochonk (§9.6); it is not portable to our
+pack, but it is independent evidence that the guard's cost is real and recoverable. And #11014 shows that patch
+fetching needs a `--files` fallback: a PR can be *reviewable in aggregate* yet undownloadable at line level.
+
+**The one testable item, measured.** #11236 is mostly dsv41 (9 of its 10 files), but `engine/src/quant/x86/dot_avx2.cpp`
+upgrades `IQ1_S / IQ1_M / IQ2_XXS / IQ2_XS × Q8_K` from plain `ENTRY(...)` table rows to `_opt` / `_x4_avx2` /
+`_mt_avx2` entries, and those rows are what the CPU expert pool resolves through
+(`engine/include/strata/kernels/cpu/pool_quant.hpp:55` → `sq::checked_dot_kernel`), so a slice is both testable and
+relevant: our chat model ships as `…-iq2_xs`. Slice = `v100/patches/pr11236-dotavx2-only.patch` (the `dot_avx2.cpp`
+hunks only; applies clean at `BASE`, and Batch 0–3 never touch that TU, so old-vs-new differs by exactly that patch).
+
+Harness `v100/baseline/dot_avx2_ab.{cpp,sh}` (CPU-only, so it needed no V100 and no serving outage): two binaries —
+control compiled from the **unpatched** TU (`-DDOTAB_PLAIN_ONLY`, where the `_opt/_x4/_mt` symbols do not exist), and
+new = unpatched + slice — run interleaved by `taskset`, best-of-7, random blocks regenerated every iteration, with the
+plain kernel in the same binary as the oracle. Two harness bugs had to be fixed before the numbers meant anything:
+1. Comparing results with `==`/`signbit` makes **NaN** look like a 0-ULP failure, and random bytes put NaN/Inf in the
+   scale halves often: the first run reported 116k/200k "ulp_bad" for `iq2_xs_opt`. `classify()` now separates finite
+   mismatches (`ulp_bad`) from exactly-one-side-non-finite (`nan_only`) — both went to **0**.
+2. The `_mt` oracle read and wrote **out of bounds**: `dot_X_mt_avx2(n, w, row_bytes, acts[], nt, out[], r0, r1, scale)`
+   fills `out[t][i] = dot(row r0+i, act t) * scale` over the whole row range, but we passed one float per token and asked
+   for 64 rows from a 4-row fixture. That is why its first two runs looked both bit-wrong and 4–7× slower per row; after
+   the fix (`MT_ROWS = 32`, `nt × MT_ROWS` output cells, per-row timing divided by `MT_ROWS*nt`) it checks cleanly.
+
+```
+type      plain old  plain new   drift   opt new  opt speedup  x4 speedup  mt speedup   ulp_bad / nan_only (opt,x4,mt)
+iq2_xs        217.0      217.1   1.00x     167.1        1.30x       1.19x       2.04x   (0,0,0) / (0,0,0)
+iq2_xxs       207.5      278.7   1.34x     226.8        1.23x       1.48x       2.66x   (0,0,0) / (0,0,0)
+iq1_s         196.3      186.4   0.95x     138.8        1.34x       1.31x       1.82x   (0,0,0) / (0,0,0)
+iq1_m         214.6      203.8   0.95x     300.4        0.68x       0.78x       1.43x   (0,0,0) / (0,0,0)
+```
+(ns per call; per row for `x4`/`mt`; box = i9-7980XE, AVX2 only, core pinned; `mt` = 20k iterations × 32 rows × 8 tokens
+= 5.1M oracle cells, `opt`/`x4` = 200k iterations each.)
+
+Findings:
+- **The PR's bit-identity claim holds under our test**: `_opt`, `_x4_avx2` and `_mt_avx2` all reproduce the plain
+  kernels' results exactly — 0 finite-result mismatches and 0 one-sided NaNs across 200k random blocks per shape.
+  (The PR ships no test for these kernels, so this is the first check either side has.)
+- **Speed, within the same binary** (the trustworthy column): 1.23–1.34× on single-row dots and 1.8–2.7× on the
+  multi-token shape for IQ2_XS/IQ2_XXS/IQ1_S — but **IQ1_M regresses** (0.68× single-row, 0.78× x4; only `mt` is
+  1.43× faster). A CPU-experts configuration running IQ1_M experts would get slower, not faster.
+- The `drift` column is a caution about this box, not about the patch: `plain new / plain old` should be ~1.00 and is,
+  for three of four types, but `iq2_xxs` moved 1.34× between two binaries that differ only by added code in the same TU
+  (and `iq2_xs` control moved 0.73× in an earlier build). Layout/I-cache effects at 200 ns/call are that large here, so
+  cross-binary absolute timings are not meaningful on this rig — only within-binary opt-vs-plain ratios are.
+- **Verdict: do not adopt.** The path it speeds up is the CPU expert pool, and our accepted serving regime (§9.4/§9.5
+  policy) keeps experts GPU-resident, so the win would never be executed. It stays packaged
+  (`pr11236-dotavx2-only.patch` + `dot_avx2_ab.sh`) as a verified option for any future CPU-experts config — where the
+  table entry for IQ1_M would want a guard, and where the upstream post is worth making (measured 0-ULP confirmation +
+  AVX2 timings + the IQ1_M regression) — see §10's rule that no upstream post goes out without user approval.
+
+Batch 4 therefore closes with: 2 HIP PRs and 2 wrong-arch PRs unreachable, 1 parked on rebase cost (#8124), 1 not our
+model family (#11004), and 1 measured CPU-only win that our config cannot use (#11236 slice). No new accepted patch, no
+new image. Artifacts: `v100/patches/pr11236-dotavx2-only.patch`, `v100/baseline/dot_avx2_ab.{cpp,sh}`, box logs
+`~/v100/logs/dotab{,2,3}.log`, raw `~/dotab/{old.txt,new.txt,ulp.txt}`, fork commits `147918f 88a2a46 a8242aa b02417e
+ad5dfe5 72d30a2 b6d8be6 4eabc9f`.
