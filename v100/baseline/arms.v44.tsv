@@ -1,0 +1,34 @@
+# v0.2.44 pin-upgrade arms - stock v0.2.44 vs v0.2.44+7 vs our currently accepted image.
+# Run from the box (bench.sh docker mode; DOCKER_IMAGE holds the registry prefix):
+#
+#   DOCKER_IMAGE=strata-exp: ~/v100/baseline/bench.sh --label v44 \
+#       --pack /data/NemoChonk-Nano-95B/NemoChonk-Nano-95B-A7B-Ultra.strata \
+#       --arms ~/v100/baseline/arms.v44.tsv --peer-device 1 \
+#       --sizes 4096,16384,24576 --ctx 32768 --rounds 2 --skip-kbench
+#
+# Why these three arms, in this order (the first is the reference, so summary.py deltas read as "what the new pin
+# does to the config we actually run today"):
+#   ref_b1 = strata-exp:b1  = b931c3063 (v0.2.41) + all 14 accepted patches, NCX_PP_STAGE=64 (report 9.4/9.5).
+#   v44    = 464a7bde8 (v0.2.44) stock, no patches, no env pin. This is the "run a baseline test too" arm, and it
+#          is also the interesting one: v0.2.44's ncx_arch.hpp VOLTA case already sets trunk_dp = true and
+#          expert_i8 = 2 (commit ab713866a, whose own comment claims V100 decode +14 % / prefill +54 %,
+#          golden 92.09 / 0.0839), which is a large part of what two of our patches do. No NCX_PP_STAGE here:
+#          the staging auto-grow belongs to #10671, which is still OPEN and unmerged, so stock v0.2.44 behaves
+#          like our pinned arm by default.
+#   v44a   = 464a7bde8 + the seven accepted patches that land on v0.2.44 without hand-resolution
+#          (#9916 #10842 #10779 #10969 #11246 #10840 #11306; branch v044a, tip 21f950aa6). #11187 and #10547 are
+#          already upstream at this commit (their patches reverse-apply cleanly), and #10550 #10579 #10671
+#          #11307 #11308 conflict and are deliberately not in this arm.
+#
+# Not in any arm: #11307 (GDP Volta prompt-scan) is absent upstream (0/12 key lines present), so v44a keeps the
+# GDP path non-tensor-core; if v44a vs v44 shows a 16K prefill gap in the wrong direction, #11307/#11308 are the
+# first conflicts worth resolving.
+#
+# Parity: bench.sh writes per-round greedy.txt; compare md5s across the three arms (round 1) - expect v44 vs
+# ref_b1 to differ only where a bit-identical assumption was wrong somewhere, and v44a vs v44 to be identical
+# (all seven patches claim bit-identity).
+
+# name      binary(tag)  extra pack flags  extra env
+ref_b1	b1	--peer-pool	NCX_PP_STAGE=64
+v44	v44	--peer-pool	
+v44a	v44a	--peer-pool	
