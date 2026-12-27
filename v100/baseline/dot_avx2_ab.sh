@@ -53,14 +53,29 @@ SRC_OLD="$(prep old)" || exit 1
 SRC_NEW="$(prep new)" || exit 1
 
 # dot_avx2.cpp is not self-sufficient (it calls strata::quant::caps(), and quant/*.cpp pulls in sk_dispatch
-# which needs the x86 SK kernels), so compile the whole CPU quant layer: engine/src/quant/*.cpp plus
-# engine/src/quant/x86/*.cpp. Still seconds, and identical on both sides, which is all an A/B needs.
+# which needs the x86 SK kernels), so compile the CPU quant layer. Per-file ISA flags mirror the project's
+# own build: the *avx512* translation units get -mavx512* (they must still COMPILE here, an i9-7980XE just
+# never executes them), everything else the base AVX2 flags. Objects, then one link.
 build() {  # build <variant> <extra flags>
-  local v="$1" extra="$2" src="$WORK/src-$1"
-  local srcs=()
-  while IFS= read -r f; do srcs+=("$f"); done < <(ls "$src"/engine/src/quant/*.cpp "$src"/engine/src/quant/x86/*.cpp)
-  g++ $FLAGS $extra -I"$src/engine/include" -I"$src/engine/src/quant" "${srcs[@]}" "$HERE/dot_avx2_ab.cpp" -o "$WORK/dotab_$v" \
-    || { echo "dot_avx2_ab: $v build failed (link errors above = the slice needs more of #11236 than dot_avx2.cpp)" >&2; git -C "$STRATA" worktree remove -f "$src" 2>/dev/null; return 1; }
+  local v="$1" extra="$2" src="$WORK/src-$1" obj="$WORK/obj-$v"
+  rm -rf "$obj"; mkdir -p "$obj"
+  local f o x jobs=0 rc=0
+  while IFS= read -r f; do
+    x=""; case "$f" in *avx512*) x="-mavx512f -mavx512bw -mavx512vl -mavx512dq -mbmi2";; *avx2*) x="-mbmi2";; esac
+    o="$obj/$(echo "${f#$src/}" | tr '/.' '__').o"
+    ( g++ $FLAGS $extra $x -I"$src/engine/include" -I"$src/engine/src/quant" -c "$f" -o "$o" >"$o.log" 2>&1 ) &
+    jobs=$((jobs + 1))
+    if [ "$jobs" -ge 12 ]; then wait -n 2>/dev/null || wait; jobs=$((jobs - 1)); fi
+  done < <(ls "$src"/engine/src/quant/*.cpp "$src"/engine/src/quant/x86/*.cpp)
+  wait || rc=1
+  g++ $FLAGS $extra -I"$src/engine/include" -I"$src/engine/src/quant" "$HERE/dot_avx2_ab.cpp" \
+      "$obj"/*.o -o "$WORK/dotab_$v" 2>"$WORK/link-$v.log" || rc=1
+  if [ "$rc" != 0 ]; then
+    echo "dot_avx2_ab: $v build failed" >&2
+    grep -hE 'error|undefined reference' "$obj"/*.log "$WORK/link-$v.log" 2>/dev/null | head -6 >&2
+    git -C "$STRATA" worktree remove -f "$src" 2>/dev/null
+    return 1
+  fi
 }
 build old -DDOTAB_PLAIN_ONLY || exit 1
 build new || { git -C "$STRATA" worktree remove -f "$SRC_OLD" 2>/dev/null; exit 1; }
