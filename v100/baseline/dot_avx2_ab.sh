@@ -57,7 +57,10 @@ SRC_NEW="$(prep new)" || exit 1
 # own build: the *avx512* translation units get -mavx512* (they must still COMPILE here, an i9-7980XE just
 # never executes them), everything else the base AVX2 flags. Objects, then one link.
 build() {  # build <variant> <extra flags>
-  local v="$1" extra="$2" src="$WORK/src-$1" obj="$WORK/obj-$v"
+  local v="$1"
+  local extra="${2:-}"
+  local src="$WORK/src-$v"
+  local obj="$WORK/obj-$v"
   rm -rf "$obj"; mkdir -p "$obj"
   local f o x jobs=0 rc=0
   while IFS= read -r f; do
