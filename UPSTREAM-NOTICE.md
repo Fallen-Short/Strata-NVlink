@@ -1,5 +1,9 @@
 # Upstream notice
 
+**Strata-NVlink is a fork / companion kit of [`Niko1221/Strata`](https://github.com/Niko1221/Strata)**
+(MIT, Copyright Niko1221 and the Strata contributors). Add [`CREDITS.md`](CREDITS.md) to any copy or derivative
+that you redistribute — it names the 14 upstream PR authors whose code produces every number in this repository.
+
 `v100/files/` and the `v100/patches/*.patch` files contain **modified source from `Niko1221/Strata`**,
 upstream commit `b931c30634583e5db46bb8ef95433b13d588c249`, distributed under the MIT License
 (`LICENSE`, plus the third-party items under `notices/`). Copyright Niko1221 and the Strata contributors.

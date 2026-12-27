@@ -1,5 +1,9 @@
 # Open PRs on `Niko1221/Strata` — SM70 / V100 / NVLink, **model-agnostic only**
 
+All PR numbers, diffs and claimed gains below are **upstream authors' work** ([`../CREDITS.md`](../CREDITS.md)
+lists all 14, by PR); this document contributes only re-measurement on 2× V100-SXM2-16GB and the conclusions that
+follow from it.
+
 Filtered pass over the earlier full scan. Repo `main` = `b931c3063` (v0.2.41), scanned **2026-12-24**,
 349 open PRs, 57 pulled in full (body + changed files).
 

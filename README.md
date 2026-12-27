@@ -1,5 +1,14 @@
 # Strata-NVlink
 
+> **Fork / companion kit of [`Niko1221/Strata`](https://github.com/Niko1221/Strata)** — "Big AI models on any
+> consumer hardware". Copyright **Niko1221 and the Strata contributors**, MIT-licensed (`LICENSE`, third-party
+> items in `notices/`). This repo contains **no engine, kernels or model of its own**: it is upstream Strata
+> pinned at [`b931c3063`](https://github.com/Niko1221/Strata/tree/b931c30634583e5db46bb8ef95433b13d588c249)
+> (v0.2.41), **14 public upstream pull requests** applied on top (every diff is its author's work —
+> [`CREDITS.md`](CREDITS.md) names all 14), and our own bench/build/parity scripts plus notes. Every throughput
+> number below is upstream contributors' work, re-measured on our hardware. Not affiliated with or endorsed by
+> the upstream project.
+
 Everything measured and built to run [`Niko1221/Strata`](https://github.com/Niko1221/Strata) well on a
 **2× Tesla V100-SXM2-16GB (sm_70, SXM2 NVLink)** rig: which upstream PRs matter, the patch kit that applies them,
 the container/benchmark harness that measures them, and the numbers that decide whether a batch is worth adopting.
@@ -40,6 +49,7 @@ long-prompt number is a result.
 | `v100/series/` | the same content as `git am`-able commits + `PROVENANCE.md` (sha256s, upstream merge status, re-check commands) + `apply_series.sh` |
 | `v100/baseline/` | container build/run (`docker/`), benchmark arms (`first_bench.sh`, `bench.sh`, `decode_curve.sh`, `crossover_sweep.sh`), correctness gate (`quality_gate.sh`), serve-side A/B (`hc_serve_ab.sh`, `probe_boot.sh`) |
 | `upstream/` | item 3: draft posts and the upstream-tracking status table |
+| [`CREDITS.md`](CREDITS.md) | who actually wrote the code behind every number here — all 14 PR authors, per PR |
 
 ## Reproduce
 
@@ -64,6 +74,8 @@ Read `v100/baseline/README.md` before running anything — it explains the arm/l
 
 ## Ground rules learned the hard way (all in `docs/REPORT.md`)
 
+0. **Credit the PR author and quote their hardware.** Every win here is somebody else's patch on their own box;
+   our job was to check whether it holds on Volta, and the honest answer is sometimes no (§9.12).
 1. **Attribute a regression to a hunk, not to a batch.** We published a correction after blaming #10842 for what
    turned out to be #10671's `pp_begin` hunk — `grep -l "NCX_PP_STAGE" v100/patches/*.patch` is a 2-second check.
 2. **A patch that adds build flags is a different patch.** `--skip-build` on an un-flagged rebuild silently reverts
