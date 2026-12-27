@@ -1,0 +1,33 @@
+From 53373978ec5627928901ee70e145f01351c908a8 Mon Sep 17 00:00:00 2001
+From: Fallen-Short <359754929+Fallen-Short@users.noreply.github.com>
+Date: Sun, 27 Dec 2026 16:27:10 +0800
+Subject: [PATCH 06/14] Batch 0: PR #11187 (upstream @Niko1221/Strata, OPEN at
+ export) - applied cleanly
+
+---
+ engine/src/nemochonk/ncx/ncx_main.cu | 8 ++++----
+ 1 file changed, 4 insertions(+), 4 deletions(-)
+
+diff --git a/engine/src/nemochonk/ncx/ncx_main.cu b/engine/src/nemochonk/ncx/ncx_main.cu
+index 65aa45463..f619ec802 100644
+--- a/engine/src/nemochonk/ncx/ncx_main.cu
++++ b/engine/src/nemochonk/ncx/ncx_main.cu
+@@ -4007,11 +4007,11 @@ void Engine::run_moe_pool(Layer& l, int T, int phase) {
+     const bool use_cpu = cpool && decode_like && cpu_experts_on && (cpu_max_pinned > 0 || cpu_max_pageable > 0);  // nc-fastmtp: off while drafting
+     const double ht_a = prof ? now_s() : 0;
+     if (phase != 3 && phase != 5) {
++        if ((size_t)l.moe_slot < promo_pending.size() && promo_pending[(size_t)l.moe_slot]) {
++            CK(cudaStreamWaitEvent(st, ev_promo[(size_t)l.moe_slot], 0));
++            promo_pending[(size_t)l.moe_slot] = 0;
++        }
+         if (decode_like) {
+-            if ((size_t)l.moe_slot < promo_pending.size() && promo_pending[(size_t)l.moe_slot]) {
+-                CK(cudaStreamWaitEvent(st, ev_promo[(size_t)l.moe_slot], 0));
+-                promo_pending[(size_t)l.moe_slot] = 0;
+-            }
+             tab_flush(l.moe_slot);
+         }
+         pp.early = early_on && d_tab_all && decode_like && !peer && taps_dir.empty() && !sub_cb;
+-- 
+2.43.0
+

@@ -83,11 +83,14 @@ printf '\n== 1/5 apply  '; printf '('; printf '%s ' "${PATCHES[@]##*/}"; printf 
 if git -C "$WT" am "${PATCHES[@]}" >/tmp/check_base_am.log 2>&1; then
   log "PASS - all ${#PATCHES[@]} patches land cleanly"
 else
-  FAILED="$(grep -c '^Applying' /tmp/check_base_am.log 2>/dev/null || echo 0)"
-  log "FAIL - patch #${FAILED} of ${#PATCHES[@]} does not land"
-  log "failing patch: $(grep -m1 '^Applying' /tmp/check_base_am.log | sed 's/^Applying //')"
+  # `git am` logs one "Applying" line per patch it *starts*, so the last one names the patch that died.
+  FAILED="$(grep -c '^Applying' /tmp/check_base_am.log 2>/dev/null || true)"; FAILED="${FAILED:-1}"
+  IDX=$((FAILED - 1)); [ "$IDX" -lt 0 ] && IDX=0; [ "$IDX" -ge "${#PATCHES[@]}" ] && IDX=$(( ${#PATCHES[@]} - 1 ))
+  FAILPATCH="${PATCHES[$IDX]}"
+  log "FAIL - patch #${FAILED} of ${#PATCHES[@]} does not land: $(basename "$FAILPATCH")"
+  log "subject: $(sed -n 's/^Subject: //p' "$FAILPATCH" | head -1)"
   log "first conflict context:"
-  sed -n '/^Reworking\|^error:/,+6p' /tmp/check_base_am.log | sed 's/^/    /'
+  sed -n '/^error:/,+4p' /tmp/check_base_am.log | head -12 | sed 's/^/    /'
   [ -d "$WT/.git/rebase-apply" ] || [ -d "$WT/.git/apply" ] || true
   git -C "$WT" am --abort >/dev/null 2>&1 || true
   if grep -qi 'corrupt patch\|does not look like a diff\|invalid ident' /tmp/check_base_am.log; then

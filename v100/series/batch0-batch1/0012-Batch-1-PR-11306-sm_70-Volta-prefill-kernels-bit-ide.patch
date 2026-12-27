@@ -1,7 +1,7 @@
-From 0e02cbea0cd5be98355f3257d6f5cf0b05653ef0 Mon Sep 17 00:00:00 2001
+From 55bacfdcc7f5bb040fc76120ff5137cec5bc70e6 Mon Sep 17 00:00:00 2001
 From: Fallen-Short <359754929+Fallen-Short@users.noreply.github.com>
 Date: Sun, 27 Dec 2026 13:58:29 +0800
-Subject: [PATCH 2/4] Batch 1 (PR #11306): sm_70 Volta prefill kernels,
+Subject: [PATCH 12/14] Batch 1 (PR #11306): sm_70 Volta prefill kernels,
  bit-identical
 
 Part of the Batch 1 trio #11306 #11307 #11308 (3 files, +813/-29 combined). Measured on

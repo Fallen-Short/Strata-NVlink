@@ -6,29 +6,64 @@ re-derived from a cumulative diff.
 
 ## Series
 
-| dir | commit | subject | sha256 |
-|---|---|---|---|
-| `batch0-batch1/0001-…` | `485ffa530` | Batch 0 cumulative (14 files, +179/−58; **#10671** is inside, so **`NCX_PP_STAGE=64` is required**) | `5139fb65e5998d97586d755ade40b0db91559a81353ce4e051bf12a4a3c85128` |
-| `batch0-batch1/0002-…` | `0e02cbea0` | Batch 1 PR #11306 — sm_70 FP16 WMMA grouped expert kernels | `5cf169c1e93cb341478e7185544f9ab191bffceb65c051880a03c7bec83fbd3a` |
-| `batch0-batch1/0003-…` | `800d60ca6` | Batch 1 PR #11307 — sm_70 GDP prompt-scan kernels | `6223517c29e11818ad35128833d9d2c874bb217d10e721a77c4027d27e84d097` |
-| `batch0-batch1/0004-…` | `826abcbdb` | Batch 1 PR #11308 — sm_70 FP16 WMMA attention/indexer/top-k prefill | `ff7d9894772297d2c7edca9a12353bcb55e7deff8287f53685945462e9ae3731` |
-| `batch2/0001-…` | `0f5239c69` | Batch 2 PR #11085 — `STRATA_HC_FAST` hyper-connection read (opt-in, no serve gain measured) | `19b436ab2f490406b99f221212af718716a37f94baad2c405152307c482c1a6b` |
+Series `batch0-batch1/` was re-exported **one commit per PR** on 2026-12-27 (it used to be one cumulative Batch 0
+commit + three Batch 1 commits, which made a drift failure say "Batch 0 broke" instead of naming a PR — see
+[`DRIFT-LOG.md`](DRIFT-LOG.md)). sha256 truncated to 12 for the table; full values:
+`sha256sum batch0-batch1/*.patch`.
 
-Branches kept in the local clone for reference: `batch-series-b931c3063` (the 4 commits above),
-`batch2-hc-b931c3063` (base + Batch 2 only). Neither is checked out.
+| patch | PR | commit | one-line | sha256 (12) | apply state on `b931c3063` |
+|---|---|---|---|---|---|
+| `0001` | #9916 | `ff450c6c0` | keep Pascal/Volta opt-in state local to setup tests | `9931e92829d0` | clean |
+| `0002` | #10842 | `bd015dffd` | sum per-stage resident slots for `default_share_has_work` (shared engine, **not** the pin) | `e4f0dbef05fe` | clean |
+| `0003` | #10779 | `01472da13` | GDN full XOR warp reduction, stream 4 floats at a time | `25443ce67eb2` | clean |
+| `0004` | #10969 | `eac6f8247` | wire fused Q/K prep into the sm_75 GDN TC scan (stops non-finite output) | `f30c41bfc5b4` | clean |
+| `0005` | #11246 | `cbeee3e2b` | q4_lite Q4_K/Q5_K gate-up, Q4_K down on fused `mma.sync` prompt kernels | `1ec99dc664b8` | clean |
+| `0006` | #11187 | `53373978e` | ncx: wait on `ev_promo` before non-decode pool staging | `b03dc6ee1c70` | clean here; **first hunk upstream rejects** (`ncx_main.cu:4007`) from v0.2.42 up |
+| `0007` | #10547 | `7a67c1fd4` | default Pascal DP4A trunk prefill to X8 | `95783d544b06` | clean |
+| `0008` | #10840 | `fa2002de9` | restrict Blackwell grouped kernels to the probed device | `aed1e71f89b9` | **hand-merged** (decision below) |
+| `0009` | #10550 | `94f6a588c` | enable `trunk_dp` and `expert_i8=2` by default (`ncx_arch.hpp`) | `4d2ca1861fce` | clean with `-3` |
+| `0010` | #10579 | `7fcd95acc` | `prefill_super()` for long prompts (fixes upstream #10480) | `933dce816ef3` | **hand-merged** (decision below) |
+| `0011` | #10671 | `ec6a4e6bd` | pin `h_lat`/`h_ycpu` on CUDA, `f16tc` only `sm == 70`, grow `pp_begin` staging | `3a73cd5ec766` | **hand-merged** — this commit makes `NCX_PP_STAGE=64` mandatory |
+| `0012` | #11306 | `55bacfdcc` | sm_70 FP16 WMMA grouped expert kernels | `95aff3765805` | clean |
+| `0013` | #11307 | `10c9945f9` | sm_70 GDP prompt-scan kernels | `c00f2d0edf56` | clean |
+| `0014` | #11308 | `526cc5e06` | sm_70 FP16 WMMA attention / indexer / top-k prefill | `ff3c48f373f5` | clean |
+| `batch2/0001` | #11085 | `0f5239c69` | `STRATA_HC_FAST` hyper-connection read (opt-in, no serve gain) | `19b436ab2f490406b99f221212af718716a37f94baad2c405152307c482c1a6b` | clean; **not a prefix** of the above |
 
-**Round-trip verification (re-exported 2026-12-27 after correcting the #10842 → #10671 misattribution in the
-commit messages; new shas below):** `git am batch0-batch1/*.patch` into a fresh detached worktree at
-`b931c3063` reproduced the series branch tree exactly (`git diff --quiet batch-series-b931c3063 HEAD` → clean).
-`batch2/0001` also applies cleanly on top of Batch 0+1 (not how the `hc` build was made — see below).
+Branches kept in the local clone for reference: `batch0-perpr-b931c3063` (the 14 commits above),
+`batch-series-b931c3063` (the old 4-commit export), `batch2-hc-b931c3063` (base + Batch 2 only). None checked out.
+
+**Equivalence proof, not a claim:** the per-PR series was rebuilt from `../patches/pr<N>.patch` (`git apply -3` +
+`git commit`, four conflicts resolved by hand), then `git diff --quiet 485ffa530 HEAD` (the old cumulative Batch 0
+commit) → **identical tree**, and `git diff --quiet batch-series-b931c3063 HEAD` (Batch 0 + Batch 1) → **identical
+tree**. `git am batch0-batch1/*.patch` into a fresh detached worktree at `b931c3063` replays all 14 cleanly, and
+`batch2/0001` still applies on top (not how the `hc` build was made — see below).
+
+## The four hand-merged PRs — review these, they are our judgement calls
+
+1. **#10840** (`ncx_expert_grouped.inc` ~276). Main had added its own arch gate; #10840 gates on the device that
+   passed the `k_bw_feat` probe. Both kept:
+   `const bool bw_path = !dp4a && g_bw_device >= 0 && gdev == g_bw_device && dev_sm == 120 && sc.aq && sc.as;`
+   (`g_bw_device` defaults `-1` = off, set only by `set_bw_experts`; `ncx_kernels.cu:638,655,673`). Also refreshed
+   the stale `selected by g_bw_on` comment on the `ncx_expert_bw.inc` include.
+2. **#10579** (`ncx_serve.inc` ~768). Main added a `pre_tail` split (checkpoint at `[/INST]` for prompts ending in
+   `[THINK]`/`[/THINK]`); #10579 added the `prefill_super()` loop. Both kept, super spans capped at `pp_main_end`
+   instead of `n`: `if (use_super && (pp_main_end - o) > mtp_tail && (pp_main_end - o) > e.pp_T)`, step clamped
+   against `pp_main_end`, checkpoint condition inside the super branch mirrors main's
+   `if (o < n && (o % 4096 == 0 || o == pre_tail))`. Uncapped, #10579 swallows the `pre_tail` checkpoint.
+3. **#10671** (`ncx_main.cu:2005`). Main meanwhile wrote `pack.is_gguf || (acfg.expert_i8 >= 2 || ...)`. Merged as
+   `pack.is_gguf || (pp_aliasing ? (acfg.grouped_i8 >= 2 || acfg.grouped_dp4a >= 2 || bw_active) : (acfg.expert_i8 >= 2 || ...))`
+   so GGUF still forces the 8192-byte `aq` stride in both branches.
+4. **#10671 remaining hunks** (context had moved): `f16tc` → `arch.sm == 70` (`ncx_main.cu:1882`),
+   `cudaHostRegister(h_lat/h_ycpu)` unguarded for CUDA+HIP (`ncx_main.cu:~2768`), `pp_begin` stage-growth block
+   (`ncx_main.cu:~3243` and after the budget re-check).
 
 ## Which build label = which prefix
 
 | build label | patch set | note |
 |---|---|---|
 | `base` | none | control / version-skew reference |
-| `b0` | `batch0-batch1/0001` | must serve with `NCX_PP_STAGE=64` |
-| **`b1`** | `batch0-batch1/0001..0004` | **the accepted arm** (report §9.6/§9.7) |
+| `b0` | `batch0-batch1/0001..0011` | must serve with `NCX_PP_STAGE=64` |
+| **`b1`** | `batch0-batch1/0001..0014` | **the accepted arm** (report §9.6/§9.7) |
 | `hc` | `batch2/0001` on **plain base** | *not a prefix of the other series*; build it from a base checkout |
 
 Build with the image builder (box: `~/v100`):

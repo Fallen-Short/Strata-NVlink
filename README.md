@@ -39,6 +39,20 @@ plus two findings that matter more than the averages:
 Noise floor measured here: ±1.8 % on the 16K number, ±0.2 % on 4K, ±0.1 % on decode. Nothing under ~2 % on the
 long-prompt number is a result.
 
+## Tested releases (upstream ships 2–3 releases a day)
+
+**Every number above describes upstream `v0.2.41` (`b931c3063`) — that single commit is [`BASE`](BASE).** Later
+releases have been run through the apply step of our drift ladder, not built:
+
+| upstream | our patch series (14 commits, one per PR) | built / parity / bench? |
+|---|---|---|
+| `v0.2.41` = `BASE` | **applies 14/14** | **yes — this is where the numbers come from** |
+| `v0.2.42`, `v0.2.43`, `v0.2.44` (latest), `origin/main` tip | **applies 5/14; #11187 rejected** at `ncx_main.cu:4007` | no — never built or measured on those bases |
+
+So the honest summary is: *ten of our eleven Batch 0 PRs still land on today's release, one needs re-exporting, and
+nothing newer than v0.2.41 has ever been measured here.* Full table, per-release commits, and what would change if
+you did re-prove them: [`TESTED-RELEASES.md`](TESTED-RELEASES.md).
+
 ## Layout
 
 | path | contents |
@@ -46,10 +60,11 @@ long-prompt number is a result.
 | `docs/REPORT.md` | the full working report: auditable PR filter, overlap analysis, difficulty batches, harness design, and every arm measured (§1–§9.12) |
 | `docs/CHECKPOINT-BATCH01.md` | the parked Batch 0/1 arm: numbers, parity gate, one-page reproduction |
 | `v100/` | the patch kit — `files/` (14 modified files), `patches/pr<N>.patch`, `batch0_cumulative.patch`, `install.sh`, `MANIFEST.md` |
-| `v100/series/` | the same content as `git am`-able commits + `PROVENANCE.md` (sha256s, upstream merge status, re-check commands) + `apply_series.sh` |
+| `v100/series/` | the same content as **14 `git am`-able commits, one per PR** (`0001..0011` Batch 0, `0012..0014` Batch 1) + `PROVENANCE.md` (sha256s, the four hand-merge decisions, upstream merge status) + `apply_series.sh` + `DRIFT-LOG.md` |
 | `v100/baseline/` | container build/run (`docker/`), benchmark arms (`first_bench.sh`, `bench.sh`, `decode_curve.sh`, `crossover_sweep.sh`), correctness gate (`quality_gate.sh`), serve-side A/B (`hc_serve_ab.sh`, `probe_boot.sh`) |
 | `upstream/` | item 3: draft posts and the upstream-tracking status table |
 | [`BASE`](BASE) | the one upstream commit every number in this repo was measured against — machine-readable, one line |
+| [`TESTED-RELEASES.md`](TESTED-RELEASES.md) | which upstream releases our stack actually lands on, and which have never been built |
 | `v100/check_base.sh` | "can a newer upstream commit host our patch stack?" — the drift ladder, cheapest step first |
 | [`CREDITS.md`](CREDITS.md) | who actually wrote the code behind every number here — all 14 PR authors, per PR |
 

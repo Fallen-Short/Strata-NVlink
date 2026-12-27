@@ -1,0 +1,72 @@
+From 7fcd95acc2762adf8877a032a41a5e31f33018da Mon Sep 17 00:00:00 2001
+From: Fallen-Short <359754929+Fallen-Short@users.noreply.github.com>
+Date: Sun, 27 Dec 2026 16:28:21 +0800
+Subject: [PATCH 10/14] Batch 0: PR #10579 (upstream @Niko1221/Strata, OPEN at
+ export) - use prefill_super() for long prompts (fixes upstream #10480)
+
+Conflicts with main's `pre_tail` split (checkpoint at [/INST] when the prompt ends with [THINK]/[/THINK]).
+Kept BOTH: the super-chunk spans are capped at `pp_main_end` instead of `n`, so #10579 cannot swallow the
+pre_tail checkpoint:
+  if (use_super && (pp_main_end - o) > mtp_tail && (pp_main_end - o) > e.pp_T)
+with the step clamped against pp_main_end and the checkpoint condition inside the super branch mirroring
+main's `if (o < n && (o % 4096 == 0 || o == pre_tail))`.
+---
+ engine/src/nemochonk/ncx/ncx_serve.inc | 34 ++++++++++++++++++++++++++
+ 1 file changed, 34 insertions(+)
+
+diff --git a/engine/src/nemochonk/ncx/ncx_serve.inc b/engine/src/nemochonk/ncx/ncx_serve.inc
+index bd7d7e4c1..a84495dd9 100644
+--- a/engine/src/nemochonk/ncx/ncx_serve.inc
++++ b/engine/src/nemochonk/ncx/ncx_serve.inc
+@@ -777,7 +777,40 @@ static int run_serve_ncx(Engine& e, int tmax, bool prefix_cache, int max_ckpts,
+         }
+         const int pp_main_end = (pre_tail > 0 ? pre_tail : n);
+         const int ppc = has_new_img_tokens ? tmax : e.pp_begin(pp_main_end - o, tmax);  // sp-pp-pool: big prefill chunk on the row scratch borrowed from the cold hot slots (restored by the first decode step)
++        // Use prefill_super() (#10480) for leading large spans so each off-card MoE expert crosses PCIe once per super-chunk
++        // instead of once per 4K e.forward() call. Keep the final mtp_tail tokens on e.forward() so mtp_prefill_chunk() has exact d_final_h.
++        // v100 merge note: #10579 was written before the pre_tail split above existed, so the super spans are capped at
++        // pp_main_end - that keeps the end-of-prompt checkpoint at pre_tail that main added.
++        const bool use_super = !has_new_img_tokens && e.pp_on && e.pp_lm_on && !e.prof;
++        const int mtp_tail = (mtp_live && e.mtp.loaded) ? (e.mtp.W_mtp + 2) : 0;
++        const int super_cap = std::max(e.pp_T, e.pp_super_T);
++        bool used_super = false;
+         while (o < n) {
++            if (use_super && (pp_main_end - o) > mtp_tail && (pp_main_end - o) > e.pp_T) {
++                int step = std::min(super_cap, (pp_main_end - o) - mtp_tail);
++                const int rem = (o + step) % 4096;
++                if (rem != 0 && (o + step) < pp_main_end && step > e.pp_T + rem) step -= rem;
++                if (step > e.pp_T) {
++                    const bool is_last = (o + step == n);
++                    e.prefill_super(ids.data() + o, step, /*want_last_logits=*/is_last);
++                    used_super = true;
++                    o += step;
++                    if (o < n && (o % 4096 == 0 || o == pre_tail)) { std::vector<int> save(live); live.resize((size_t)o); add_ckpt(); live = std::move(save); }
++                    const double nw = now_s();
++                    if (nw - last_pp > 0.25 || o == n) {
++                        std::printf("PP %d %d %.2f %.2f\n", o, n, (nw - t0) * 1000.0, (o - reused) / std::max(1e-9, nw - t0));
++                        std::fflush(stdout);
++                        last_pp = nw;
++                    }
++                    if (stop_req()) { stopped = true; break; }
++                    continue;
++                }
++            }
++            if (used_super) {
++                CK(cudaStreamSynchronize(e.st));
++                CK(cudaStreamSynchronize(e.stc));
++                used_super = false;
++            }
+             int T = std::min(ppc, n - o);
+             if (pre_tail > o && o + T > pre_tail) T = pre_tail - o;
+             const int to4k = 4096 - (o % 4096);
+@@ -796,6 +829,7 @@ static int run_serve_ncx(Engine& e, int tmax, bool prefix_cache, int max_ckpts,
+             }
+             if (stop_req()) { stopped = true; break; }
+         }
++        if (used_super) { CK(cudaStreamSynchronize(e.st)); CK(cudaStreamSynchronize(e.stc)); used_super = false; }
+         const double pp_ms = (now_s() - t0) * 1000.0;
+         if (stopped) {
+             if (e.pp_on) e.pp_end();
+-- 
+2.43.0
+

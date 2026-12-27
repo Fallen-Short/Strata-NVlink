@@ -1,0 +1,59 @@
+From ff450c6c0300bb99a082ad93034ae1fc68613143 Mon Sep 17 00:00:00 2001
+From: Fallen-Short <359754929+Fallen-Short@users.noreply.github.com>
+Date: Sun, 27 Dec 2026 16:27:09 +0800
+Subject: [PATCH 01/14] Batch 0: PR #9916 (upstream @Niko1221/Strata, OPEN at
+ export) - applied cleanly
+
+---
+ terminal/tools/test_setup_build_archs.py     | 10 ++++++++--
+ terminal/tools/test_setup_component_start.py |  3 ++-
+ 2 files changed, 10 insertions(+), 3 deletions(-)
+
+diff --git a/terminal/tools/test_setup_build_archs.py b/terminal/tools/test_setup_build_archs.py
+index 930f0ac45..55e1f85cd 100644
+--- a/terminal/tools/test_setup_build_archs.py
++++ b/terminal/tools/test_setup_build_archs.py
+@@ -2,9 +2,11 @@
+ 
+     python -m unittest tools.test_setup_build_archs
+ """
++import os
+ import sys
+ import unittest
+ from pathlib import Path
++from unittest import mock
+ 
+ ROOT = Path(__file__).resolve().parents[1]
+ sys.path.insert(0, str(ROOT))
+@@ -23,8 +25,12 @@ class BuildArchs(unittest.TestCase):
+     def test_one_card_stays_one_architecture(self):
+         self.assertEqual(setup.local_build_archs([89], [card(0, 89, 24)]), [89])
+ 
+-    def test_a_card_older_than_sm75_is_left_out(self):
+-        self.assertEqual(setup.local_build_archs([86], [card(0, 86), card(1, 61)]), [86])
++    @mock.patch.object(setup, "OLD_GPUS", None)
++    def test_a_pascal_card_is_only_included_with_opt_in(self):
++        found = [card(0, 86), card(1, 61)]
++        for opt_in, expected in (("", [86]), ("1", [61, 86])):
++            with self.subTest(opt_in=opt_in), mock.patch.dict(os.environ, {"STRATA_EXPERIMENTAL_SM60": opt_in}):
++                self.assertEqual(setup.local_build_archs([86], found), expected)
+ 
+     def test_no_card_answer_keeps_the_given_ones(self):
+         self.assertEqual(setup.local_build_archs([75, 86], []), [75, 86])
+diff --git a/terminal/tools/test_setup_component_start.py b/terminal/tools/test_setup_component_start.py
+index e9104db23..83b86858b 100644
+--- a/terminal/tools/test_setup_component_start.py
++++ b/terminal/tools/test_setup_component_start.py
+@@ -42,7 +42,8 @@ class ComponentStart(unittest.TestCase):
+             st.enter_context(mock.patch.object(setup, "split_budget", return_value=False))
+             st.enter_context(mock.patch.object(setup, "split_mmap", return_value=False))
+             st.enter_context(mock.patch.object(setup, "recommend_remote_expert_opt"))
+-            st.enter_context(mock.patch.object(setup, "old_gpus_opt_in", return_value=[]))
++            st.enter_context(mock.patch.object(setup, "OLD_GPUS", None))
++            st.enter_context(mock.patch.object(setup, "old_gpus_opt_in", return_value=None))
+             for name in ("engine_runs_on", "engine_archs_hip", "hip_runtime_beside_exe"):
+                 st.enter_context(mock.patch.object(setup, name, side_effect=AssertionError("legacy engine lookup: " + name)))
+             self.server = st.enter_context(mock.patch.object(setup.subprocess, "call", return_value=0))
+-- 
+2.43.0
+
