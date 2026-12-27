@@ -1,0 +1,114 @@
+# docker-compose.strata-exp.yml - run the custom strata-exp image on the 2x V100 box.
+#
+#   PACK=/data/models/NemoChonk-Nano-95B/Nano-95B.strata LABEL=base \
+#     docker compose -f docker-compose.strata-exp.yml --profile bench run --rm exp-bench
+#   docker compose -f docker-compose.strata-exp.yml run --rm exp-shell
+#   docker compose -f docker-compose.strata-exp.yml up exp-serve        # ncx serve on stdin/stdout
+#
+# Same host/GPU layout as your docker-compose.strata-v100.yml: host devices 1,2 are visible inside the
+# container as 0,1, so the peer is --peer-device 1.
+#
+# Storage split (this box): the NVMe is /models on the host = /data in the container, and it holds ONLY
+# model files. The build tree, the prompt corpus and every result stay on the SSD under $HOME, mounted at
+# the SAME path inside the container so a path is identical in and out.
+#   NVMe : /models/…            -> /data/…            (packs, GGUF, tokenizer folders)
+#   SSD  : $HOME/strata-baseline -> $HOME/strata-baseline (corpus, results, logs, worktrees)
+#
+# NOTE on serving: `ncx` (packs) speaks the Strata serve line protocol over stdin/stdout and has no HTTP
+# server. For an OpenAI-compatible endpoint use ENGINE=strata-nemochonk with PORT= (that engine loads
+# community GGUF/safetensors, not .strata packs).
+
+x-gpu: &gpu
+  deploy:
+    resources:
+      reservations:
+        devices:
+          - driver: nvidia
+            device_ids: ["1", "2"]
+            capabilities: [gpu]
+  ulimits:
+    memlock:
+      soft: -1
+      hard: -1
+  shm_size: 2gb
+  ipc: host
+
+x-paths: &paths
+  volumes:
+    - /models:/data
+    - ${HOME:?set HOME}/strata-baseline:${HOME?}/strata-baseline
+
+services:
+  # ---- measurement arm: one bench run, writes its JSON into /data ----
+  exp-bench:
+    image: strata-exp:${LABEL:-base}
+    profiles: ["bench"]
+    <<: [*gpu, *paths]
+    environment:
+      # nothing here is required by ncx itself: the flags are the command line below
+      CTX: "${CTX:-32768}"
+      NCX_PROF: "${NCX_PROF:-0}"          # NCX_PROF=1 adds per-phase prefill timings to stderr
+    command:
+      - bench
+      - --model
+      - "${PACK:?set PACK=/data/.../Nano-95B.strata}"
+      - --ctx
+      - "${CTX:-32768}"
+      - --peer-device
+      - "${PEER_DEVICE:-1}"
+      - --prompts
+      - "${PROMPTS:-${HOME}/strata-baseline/corpus/prompts.json}"
+      - --ids
+      - "${SIZES:-4096,16384,65536}"
+      - --gen
+      - "${GEN:-128}"
+      - --out
+      - "${OUT:-${HOME}/strata-baseline/results/docker-${LABEL:-base}/bench-${LABEL:-base}.json}"
+    restart: "no"
+
+  # ---- golden / bit-parity run ----
+  exp-golden:
+    image: strata-exp:${LABEL:-base}
+    profiles: ["golden"]
+    <<: [*gpu, *paths]
+    command:
+      - golden
+      - --model
+      - "${PACK:?set PACK=/data/.../Nano-95B.strata}"
+      - --ctx
+      - "${CTX:-32768}"
+      - --peer-device
+      - "${PEER_DEVICE:-1}"
+      - --prompts
+      - "${PROMPTS:-${HOME}/strata-baseline/corpus/prompts.json}"
+      - --out
+      - "${OUT_DIR:-${HOME}/strata-baseline/results/docker-${LABEL:-base}/golden-${LABEL:-base}}"
+    restart: "no"
+
+  # ---- interactive (image has sh, curl, procps, iproute2 - no python) ----
+  exp-shell:
+    image: strata-exp:${LABEL:-base}
+    profiles: ["shell"]
+    <<: [*gpu, *paths]
+    entrypoint: ["sh"]
+    stdin_open: true
+    tty: true
+    restart: "no"
+
+  # ---- ncx serve on stdin/stdout (drive it with the Strata terminal or by hand) ----
+  exp-serve:
+    image: strata-exp:${LABEL:-base}
+    <<: [*gpu, *paths]
+    environment:
+      PACK: "${PACK:?set PACK=/data/.../Nano-95B.strata}"
+      CTX: "${CTX:-32768}"
+      PEER_DEVICE: "${PEER_DEVICE:-1}"
+      # VRAM_GIB: "28"        # cap the resident expert tier on GPU 0
+      # RAM_GIB: "48"         # pinned host RAM for the cold expert tier
+      # CPU_EXPERTS: "12"
+      # NCX_OLDTC2: "0"       # per-arm switches to turn Batch 1 kernels off
+    stdin_open: true
+    tty: true
+    ports:
+      - "127.0.0.1:8081:8080"   # only meaningful with ENGINE=strata-nemochonk + PORT=8080
+    stop_grace_period: 2m

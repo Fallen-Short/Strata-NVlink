@@ -1,0 +1,574 @@
+# source HEAD: b931c30634583e5db46bb8ef95433b13d588c249
+# exported: 2026-12-27 04:10:52 UTC
+# staged diff of v100_worktree (Batch 0 cumulative, 14 files)
+diff --git a/engine/include/strata/prefill/share_rules.hpp b/engine/include/strata/prefill/share_rules.hpp
+index e7fc68144..b1efe7957 100644
+--- a/engine/include/strata/prefill/share_rules.hpp
++++ b/engine/include/strata/prefill/share_rules.hpp
+@@ -103,6 +103,14 @@ constexpr bool default_share_has_work(int64_t resident_slots, int64_t total_pair
+     return total_pairs <= 0 || resident_slots < total_pairs;
+ }
+ 
++/// Clamp one stage's live cache slots to the number of expert pairs in the layers that stage owns.
++/// Prevents spare slots on one GPU stage from masking misses on another stage in a multi-GPU layer split.
++constexpr int64_t clamped_stage_slots(int64_t stage_slots, int64_t stage_layers, int64_t n_expert) {
++    if (stage_slots <= 0 || stage_layers <= 0 || n_expert <= 0) return 0;
++    const int64_t stage_pairs = stage_layers * n_expert;
++    return stage_slots < stage_pairs ? stage_slots : stage_pairs;
++}
++
+ // ---- which card layouts arm the default share (BW-F, two 16 GB cards) ----
+ // Until 0.2.16 the default share was armed on one card only: a layer split left every prompt chunk below the staged-chunk limit to stream its experts over PCIe on each stage in turn, although
+ // the stages already take the pool one at a time (prefill.cpp g_cpu_pool_busy).  Two RTX 5060 Ti 16 GB (PCIe 4.0 x8, 14.3 GB/s each, EPYC 7K62 with 48 cores, UD-Q4_K_XL, DFlash2, layer split auto K = 24),
+diff --git a/engine/src/nemochonk/ncx/ncx_arch.hpp b/engine/src/nemochonk/ncx/ncx_arch.hpp
+index 2c0938065..1b97f7912 100644
+--- a/engine/src/nemochonk/ncx/ncx_arch.hpp
++++ b/engine/src/nemochonk/ncx/ncx_arch.hpp
+@@ -282,10 +282,12 @@ inline ArchConfig arch_table(ArchClass c) {
+             break;
+         case ArchClass::PASCAL:
+             k.w1_rows_per_warp = 2; k.default_tmax = 1024; k.expert_int8 = true; k.measured = true;
++            k.trunk_dp = true;     // dp4a single-token trunk GEMV (sm_61 has native __dp4a; TITAN Xp decode +16%)
++            k.expert_i8 = 2;       // 16-bit-activation dp4a decode experts (combined with trunk_dp: +34% decode on TITAN Xp)
+             k.pp_dp4a = true;
+             k.grouped_dp4a = 2;
+             k.bf16_f32 = true;
+-            k.source = "Tesla P40 24 GB / GTX 1080 Ti (sm_61): Pascal 4x DP4A prefill stack (pp_dp4a + grouped_dp4a X16 + bf16_f32), W1R=2, int8 decode experts";
++            k.source = "Tesla P40 24 GB / GTX 1080 Ti / TITAN Xp (sm_61): Pascal DP4A prefill+decode stack (trunk_dp + expert_i8=2 + pp_dp4a + grouped_dp4a X16 + bf16_f32)";
+             break;
+         case ArchClass::PASCAL_SM60:
+             // Tesla P100 (sm_60): GP100 has no hardware __dp4a instruction; keep all DP4A paths off and use FP32/FP16 FMA paths (#10716, #10523).
+@@ -380,6 +382,7 @@ inline void arch_vram_rules(ArchConfig& k, const ArchInfo& a) {
+         case ArchClass::BW_SMALL: if (gib <= 12.5) k.default_tmax = 1024; break;
+         case ArchClass::ADA: if (gib >= 22.0) k.default_tmax = 4096; else if (gib <= 12.5) k.default_tmax = 1024; break;
+         case ArchClass::AMPERE: if (gib <= 8.5) k.default_tmax = 512; break;
++        case ArchClass::PASCAL: if (a.sm < 61) { k.trunk_dp = false; k.expert_i8 = 0; } break;  // sm_60 (P100) has no hardware __dp4a
+         case ArchClass::RDNA4: if (gib <= 16.5) k.default_tmax = 1024; break;
+         case ArchClass::RDNA3: if (gib <= 12.5) k.default_tmax = 1024; break;
+         case ArchClass::RDNA2: if (gib <= 8.5) k.default_tmax = 1024; break;
+diff --git a/engine/src/nemochonk/ncx/ncx_expert_grouped.inc b/engine/src/nemochonk/ncx/ncx_expert_grouped.inc
+index 94106096b..24a656b45 100644
+--- a/engine/src/nemochonk/ncx/ncx_expert_grouped.inc
++++ b/engine/src/nemochonk/ncx/ncx_expert_grouped.inc
+@@ -37,7 +37,7 @@ static int grouped_device_sm(int dev) {
+     }
+     return sm[dev];
+ }
+-#include "ncx_expert_bw.inc"  // sp-pp-bw: sm_120 block-scaled MXFP4 kernels (selected by g_bw_on in the launcher below)
++#include "ncx_expert_bw.inc"  // sp-pp-bw: sm_120 block-scaled MXFP4 kernels (selected by g_bw_device in the launcher below)
+ #include "ncx_expert_bw_big.inc"  // sp-basalt-pp: the same kernels for up to 64 pairs of an expert per CTA (big chunks)
+ __device__ __forceinline__ uint32_t to_tf32(float x) {
+     uint32_t r;
+@@ -269,17 +269,19 @@ static bool launch_expert_pairs_grouped(const ExpDesc* tab, const int* d_ids, co
+     // that made the same pair TF32 in one run and dp4a in another (plain vs drafted prefill, golden md5). Rows of the call decide: chunks of >= 32 rows only, never decode windows.
+     const bool dp4a = g_grouped_dp4a && sc.aq && sc.as;
+     if ((!g_grouped_on && !dp4a) || g_cur_T < NCX_GROUPED_MIN_T || np < 1 || np > (1 << 20) || g_expert_mode != 0) return false;
++    int gdev = 0;
++    if (cudaGetDevice(&gdev) != cudaSuccess) return false;
+ #if !defined(STRATA_USE_HIP)
+     const int dev_sm = grouped_device_sm(grouped_device());
+     if (!dp4a && dev_sm < 80) return false;  // TF32 / INT8 mma.sync kernels compile to empty bodies below sm_80
+-    const bool bw_path = !dp4a && g_bw_on && dev_sm == 120 && sc.aq != nullptr && sc.as != nullptr;
++    // v100 merge: main gates the Blackwell path on arch (dev_sm == 120), #10840 on the device that actually passed the
++    // k_bw_feat probe (g_bw_device, default -1 = off). Keep both so a mixed rig never runs sm_120a code on an unprobed card.
++    const bool bw_path = !dp4a && g_bw_device >= 0 && gdev == g_bw_device && dev_sm == 120 && sc.aq != nullptr && sc.as != nullptr;
+     const bool i8_path = !dp4a && !bw_path && g_grouped_i8 > 0 && sc.aq != nullptr && sc.as != nullptr;
+     if (!dp4a && !bw_path && !i8_path && (sc.a == nullptr || sc.h == nullptr)) return false;
+ #else
+     if (sc.a == nullptr || sc.h == nullptr) return false;
+ #endif
+-    int gdev = 0;
+-    cudaGetDevice(&gdev);
+     gdev &= 15;
+     GroupedScratch& gs = g_gs[gdev];
+     const int need2 = 512 + (np + NCX_GPC - 1) / NCX_GPC;
+diff --git a/engine/src/nemochonk/ncx/ncx_kernels.cu b/engine/src/nemochonk/ncx/ncx_kernels.cu
+index 9e9233269..813273665 100644
+--- a/engine/src/nemochonk/ncx/ncx_kernels.cu
++++ b/engine/src/nemochonk/ncx/ncx_kernels.cu
+@@ -635,7 +635,7 @@ static int g_cur_T = 0;  // sp-moe: token rows of the forward call that launches
+ #define NCX_GROUPED_MIN_T 32
+ static int g_grouped_dp4a = 0;
+ static int g_grouped_on = 0;  // set from the arch table (set_grouped_prefill)
+-static int g_bw_on = 0;       // sp-pp-bw: sm_120 block-scaled MXFP4 experts in the grouped prefill path (set_bw_experts; needs the sm_120a image)
++static int g_bw_device = -1;  // Only the device that passed k_bw_feat may use the sm_120a grouped kernels.
+ static int g_bw_x2 = 0;       // M2: 0 = 1-plane MXFP8 (BT4=96, 2 CTAs/SM); set_bw_experts sets 1 unless NCX_BW_X2=0
+ #include "ncx_expert_grouped.inc"  // NVIDIA: TF32 / INT8 / sm_120 block-scaled mma.sync experts; AMD: INT8/f16 WMMA & RDNA2 fdot2 experts (ncx_expert_grouped_hip.inc)
+ #if defined(STRATA_USE_HIP)
+@@ -652,7 +652,7 @@ void set_grouped_dp4a(int mode) { g_grouped_dp4a = mode; }
+ void set_grouped_prefill(bool on) { g_grouped_on = on ? 1 : 0; }
+ void set_grouped_i8(int mode) { g_grouped_i8 = mode; }
+ void set_bw_experts(bool on) {
+-    g_bw_on = 0;
++    g_bw_device = -1;
+     if (!on) return;
+ #if !defined(STRATA_USE_HIP)
+     int dev = 0, major = 0, minor = 0, flag = 0;
+@@ -670,7 +670,7 @@ void set_bw_experts(bool on) {
+     }
+     std::fprintf(stderr, "[ncx] BW experts (sm_120a block-scaled MXFP4 MMA): %s\n", flag == 1 ? "on" : "off (no sm_120a image)");
+     if (flag != 1) return;
+-    g_bw_on = 1;
++    g_bw_device = dev;
+     g_bw_x2 = std::getenv("NCX_BW_X2") ? std::atoi(std::getenv("NCX_BW_X2")) : 1;
+ #endif
+ }
+diff --git a/engine/src/nemochonk/ncx/ncx_main.cu b/engine/src/nemochonk/ncx/ncx_main.cu
+index 65aa45463..63a31d7bf 100644
+--- a/engine/src/nemochonk/ncx/ncx_main.cu
++++ b/engine/src/nemochonk/ncx/ncx_main.cu
+@@ -223,9 +223,9 @@ static bool pp_dp4a_requested(bool arch_default = false) {
+ #endif
+ }
+ 
+-static bool pp_x16_requested() {
++static bool pp_x16_requested(ncx::ArchClass cls) {
+     const char* value = std::getenv("NCX_PP_X16");
+-    return !value || std::atoi(value) != 0;
++    return value ? std::atoi(value) != 0 : cls != ncx::ArchClass::PASCAL;
+ }
+ 
+ // DP4A reuses the BF16 dequant buffer. Size it for the widest input.
+@@ -1463,7 +1463,7 @@ struct Engine {
+         sc += 8.0 * 12288 * 4 + (double)NEXP * 24 + (double)Tmax * TOPK * 4;
+ #if !defined(STRATA_USE_HIP)
+         const bool will_dp4a = Tmax >= 32 && pp_dp4a_requested(arch_ready && acfg.pp_dp4a);
+-        if (will_dp4a) wsc_elems = std::max(wsc_elems, (double)pp_scratch_elems(Tmax, pp_x16_requested()));
++        if (will_dp4a) wsc_elems = std::max(wsc_elems, (double)pp_scratch_elems(Tmax, pp_x16_requested(arch.cls)));
+         const char* ppe = std::getenv("NCX_PP_TRUNK");
+         const bool will_pp = !will_dp4a && Tmax >= 32 && !(ppe && std::atoi(ppe) == 0) && (!arch_ready || arch.sm >= 75);
+         if (will_pp) sc += 2.0 * T * 12288 + (double)T * 12288 / 128 * 4;
+@@ -1879,7 +1879,7 @@ bool Engine::load(const std::string& path, int ctx, int tmax) {
+ 
+     // ---------------- scratch ----------------
+ #if !defined(STRATA_USE_HIP)
+-    f16tc = Tmax > 8 && arch.sm >= 70 && arch.sm < 80 && !(std::getenv("NCX_F16_TRUNK") && std::atoi(std::getenv("NCX_F16_TRUNK")) == 0);
++    f16tc = Tmax > 8 && arch.sm == 70 && !(std::getenv("NCX_F16_TRUNK") && std::atoi(std::getenv("NCX_F16_TRUNK")) == 0);
+ #endif
+     {
+         // Single aliased row-scratch allocation: eliminates ~50 separate cudaMalloc allocations + aliases GDP/DSA & shared/dense buffers.
+@@ -1917,7 +1917,7 @@ bool Engine::load(const std::string& path, int ctx, int tmax) {
+     wscratch_elems = std::max<size_t>(wscratch_elems, 1);
+ #if !defined(STRATA_USE_HIP)
+     use_pp_dp4a = Tmax >= 32 && arch.sm >= 61 && pp_dp4a_requested(acfg.pp_dp4a);
+-    pp_dp4a_x16 = pp_x16_requested();
++    pp_dp4a_x16 = pp_x16_requested(arch.cls);
+     if (use_pp_dp4a) wscratch_elems = std::max(wscratch_elems, pp_scratch_elems(Tmax, pp_dp4a_x16));
+     bf16_f32_stream = (arch.sm < 70 && acfg.bf16_f32) ? st : nullptr;
+     if (f16tc) {
+@@ -2002,7 +2002,11 @@ void Engine::alloc_row_scratch(size_t T) {
+ #else
+     const bool skip_xs_ha = false;
+ #endif
+-    const bool aq_two_plane = pack.is_gguf || (acfg.expert_i8 >= 2 || acfg.grouped_i8 >= 2 || acfg.grouped_dp4a >= 2 || acfg.bw_experts || std::getenv("NCX_BW") != nullptr);
++    // v100 merge: #10671 keeps expert_i8 / acfg.bw_experts out of the pp_aliasing branch (uses the env-aware bw_active);
++    // main's `pack.is_gguf` two-plane requirement is kept for both branches.
++    const bool aq_two_plane = pack.is_gguf || (pp_aliasing
++        ? (acfg.grouped_i8 >= 2 || acfg.grouped_dp4a >= 2 || bw_active)
++        : (acfg.expert_i8 >= 2 || acfg.grouped_i8 >= 2 || acfg.grouped_dp4a >= 2 || acfg.bw_experts || std::getenv("NCX_BW") != nullptr));
+     const size_t aq_stride = aq_two_plane ? 8192u : 4096u;
+     const bool alias_mix_exp = dmode != 0 && !f16tc && (pp_aliasing || !acfg.shortcut_overlap);
+     size_t mix_ffn_base = 0, mix_ffn_end = 0;
+@@ -2765,11 +2769,9 @@ void Engine::setup_experts() {
+             h_lat.assign(cpu_t * LAT, 0);
+             h_zf.assign(cpu_t * LAT, 0.f);
+             h_ycpu.assign(cpu_t * TOPK * LAT, 0.f);
+-#if defined(STRATA_USE_HIP)
+-            // pageable cudaMemcpyAsync is synchronous on HIP: the host would drain the stream at every CPU-expert copy. Pin the vectors (they are never resized).
++            // Pin h_lat and h_ycpu on BOTH CUDA and HIP so phase-1 D2H does not serialize mixer/shared_expert enqueue
+             (void)cudaHostRegister(h_lat.data(), h_lat.size() * 2, cudaHostRegisterPortable);
+             (void)cudaHostRegister(h_ycpu.data(), h_ycpu.size() * 4, cudaHostRegisterPortable);
+-#endif
+             d_ycpu = dalloc<float>(cpu_t * TOPK * LAT);
+             d_cpidx = dalloc<int>(cpu_t * TOPK);
+             if (cpu_mapped) {
+@@ -3240,8 +3242,9 @@ int Engine::pp_begin(int n_tokens, int tmax) {
+     const size_t hot_end = tier.slot_off[(size_t)tier.nhot_active - 1] + tier.slot_cap[(size_t)tier.nhot_active - 1];
+     const size_t hot_span = hot_end > hot_base ? hot_end - hot_base : 0;
+     const int default_stage = small_vram ? std::min(16, std::max(8, tier.nhot_active / 24)) : 64;
+-    const int stage_n = std::getenv("NCX_PP_STAGE") ? std::atoi(std::getenv("NCX_PP_STAGE")) : default_stage;
+-    const size_t extra = (size_t)std::max(0, stage_n) * tier.slot_bytes;
++    const bool stage_env_set = std::getenv("NCX_PP_STAGE") != nullptr;
++    int stage_n = stage_env_set ? std::atoi(std::getenv("NCX_PP_STAGE")) : default_stage;
++    size_t extra = (size_t)std::max(0, stage_n) * tier.slot_bytes;
+     int T = std::min(std::max(pp_max, tmax), n_tokens);
+     // Align chunk size T to multiple of 64 when > tmax
+     if (T > tmax && T < n_tokens) T = std::max(tmax, T & ~63);
+@@ -3260,6 +3263,19 @@ int Engine::pp_begin(int n_tokens, int tmax) {
+     pp_aliasing = false;
+     { size_t i = 0; row_ptrs([&](auto& q) { q = (std::remove_reference_t<decltype(q)>)pp_saved[i++]; }); }
+     if ((double)(row_need + extra) > frac * (double)hot_span) return tmax;
++    // Grow dynamic staging slots up to 256 using spare borrowed pool headroom (cuts pf_pipe staging groups in half)
++    if (!stage_env_set && !small_vram && tier.slot_bytes > 0) {
++        const size_t budget_b = (size_t)(frac * (double)hot_span);
++        const size_t headroom = (size_t)64 << 20;
++        if (budget_b > row_need + headroom) {
++            const int max_s = (int)((budget_b - row_need - headroom) / tier.slot_bytes);
++            const int target_s = std::min(256, std::max(stage_n, max_s & ~15));
++            if (target_s > stage_n) {
++                stage_n = target_s;
++                extra = (size_t)stage_n * tier.slot_bytes;
++            }
++        }
++    }
+ 
+     // Layer-major multi-chunk super-batch sizing (S = 1..max_S chunks of T tokens)
+     const bool lm_env = !std::getenv("NCX_PP_LM") || std::atoi(std::getenv("NCX_PP_LM")) != 0;
+@@ -4007,11 +4023,11 @@ void Engine::run_moe_pool(Layer& l, int T, int phase) {
+     const bool use_cpu = cpool && decode_like && cpu_experts_on && (cpu_max_pinned > 0 || cpu_max_pageable > 0);  // nc-fastmtp: off while drafting
+     const double ht_a = prof ? now_s() : 0;
+     if (phase != 3 && phase != 5) {
++        if ((size_t)l.moe_slot < promo_pending.size() && promo_pending[(size_t)l.moe_slot]) {
++            CK(cudaStreamWaitEvent(st, ev_promo[(size_t)l.moe_slot], 0));
++            promo_pending[(size_t)l.moe_slot] = 0;
++        }
+         if (decode_like) {
+-            if ((size_t)l.moe_slot < promo_pending.size() && promo_pending[(size_t)l.moe_slot]) {
+-                CK(cudaStreamWaitEvent(st, ev_promo[(size_t)l.moe_slot], 0));
+-                promo_pending[(size_t)l.moe_slot] = 0;
+-            }
+             tab_flush(l.moe_slot);
+         }
+         pp.early = early_on && d_tab_all && decode_like && !peer && taps_dir.empty() && !sub_cb;
+diff --git a/engine/src/nemochonk/ncx/ncx_serve.inc b/engine/src/nemochonk/ncx/ncx_serve.inc
+index bd7d7e4c1..a84495dd9 100644
+--- a/engine/src/nemochonk/ncx/ncx_serve.inc
++++ b/engine/src/nemochonk/ncx/ncx_serve.inc
+@@ -777,7 +777,40 @@ static int run_serve_ncx(Engine& e, int tmax, bool prefix_cache, int max_ckpts,
+         }
+         const int pp_main_end = (pre_tail > 0 ? pre_tail : n);
+         const int ppc = has_new_img_tokens ? tmax : e.pp_begin(pp_main_end - o, tmax);  // sp-pp-pool: big prefill chunk on the row scratch borrowed from the cold hot slots (restored by the first decode step)
++        // Use prefill_super() (#10480) for leading large spans so each off-card MoE expert crosses PCIe once per super-chunk
++        // instead of once per 4K e.forward() call. Keep the final mtp_tail tokens on e.forward() so mtp_prefill_chunk() has exact d_final_h.
++        // v100 merge note: #10579 was written before the pre_tail split above existed, so the super spans are capped at
++        // pp_main_end - that keeps the end-of-prompt checkpoint at pre_tail that main added.
++        const bool use_super = !has_new_img_tokens && e.pp_on && e.pp_lm_on && !e.prof;
++        const int mtp_tail = (mtp_live && e.mtp.loaded) ? (e.mtp.W_mtp + 2) : 0;
++        const int super_cap = std::max(e.pp_T, e.pp_super_T);
++        bool used_super = false;
+         while (o < n) {
++            if (use_super && (pp_main_end - o) > mtp_tail && (pp_main_end - o) > e.pp_T) {
++                int step = std::min(super_cap, (pp_main_end - o) - mtp_tail);
++                const int rem = (o + step) % 4096;
++                if (rem != 0 && (o + step) < pp_main_end && step > e.pp_T + rem) step -= rem;
++                if (step > e.pp_T) {
++                    const bool is_last = (o + step == n);
++                    e.prefill_super(ids.data() + o, step, /*want_last_logits=*/is_last);
++                    used_super = true;
++                    o += step;
++                    if (o < n && (o % 4096 == 0 || o == pre_tail)) { std::vector<int> save(live); live.resize((size_t)o); add_ckpt(); live = std::move(save); }
++                    const double nw = now_s();
++                    if (nw - last_pp > 0.25 || o == n) {
++                        std::printf("PP %d %d %.2f %.2f\n", o, n, (nw - t0) * 1000.0, (o - reused) / std::max(1e-9, nw - t0));
++                        std::fflush(stdout);
++                        last_pp = nw;
++                    }
++                    if (stop_req()) { stopped = true; break; }
++                    continue;
++                }
++            }
++            if (used_super) {
++                CK(cudaStreamSynchronize(e.st));
++                CK(cudaStreamSynchronize(e.stc));
++                used_super = false;
++            }
+             int T = std::min(ppc, n - o);
+             if (pre_tail > o && o + T > pre_tail) T = pre_tail - o;
+             const int to4k = 4096 - (o % 4096);
+@@ -796,6 +829,7 @@ static int run_serve_ncx(Engine& e, int tmax, bool prefix_cache, int max_ckpts,
+             }
+             if (stop_req()) { stopped = true; break; }
+         }
++        if (used_super) { CK(cudaStreamSynchronize(e.st)); CK(cudaStreamSynchronize(e.stc)); used_super = false; }
+         const double pp_ms = (now_s() - t0) * 1000.0;
+         if (stopped) {
+             if (e.pp_on) e.pp_end();
+diff --git a/engine/src/prefill/kernels.cu b/engine/src/prefill/kernels.cu
+index 2de631633..d7eb6cf62 100644
+--- a/engine/src/prefill/kernels.cu
++++ b/engine/src/prefill/kernels.cu
+@@ -2749,7 +2749,7 @@ cudaError_t gdn_rec_tc(float* state, const float* h, const float* gate, const fl
+             if (raw75[dev] > 0) {
+                 static const bool tc75 = [] { const char* v = std::getenv("STRATA_GDN_TC75"); return v != nullptr && std::atoi(v) != 0; }();
+                 if (!tc75) return cudaErrorNotSupported;
+-                if (split || nm != nullptr) return cudaErrorNotSupported;   // the sm_75 kernel writes the FP32 output only
++                if (split || nm != nullptr || hist != nullptr) return cudaErrorNotSupported;   // the sm_75 kernel writes the FP32 output only; the histogram-conv prep is not wired
+                 int smem = 0;
+                 if (cudaDeviceGetAttribute(&smem, cudaDevAttrMaxSharedMemoryPerBlockOptin, dev) != cudaSuccess) {
+                     cudaGetLastError();
+@@ -2777,11 +2777,22 @@ cudaError_t gdn_rec_tc(float* state, const float* h, const float* gate, const fl
+                     std::fprintf(stderr, "prefill: GDN tensor-core scan sm_75 active (STRATA_GDN_TC75=1): %d blocks of %d threads, %zu B shared memory a block\n",
+                                  HV * 4, (GTC_CW8 / 4) * 32, kTcScanSmemSm75<4>);
+                 }
++                if (fqk != nullptr) {
++                    // V-only conv + SiLU (leaves old history intact for gdn_tc_prep_fused_qk_kernel's fused Q/K conv)
++                    gdn_conv_w_kernel<<<dim3(HV, (unsigned) ((T + 4 * CONVW_TOK - 1) / (4 * CONVW_TOK))), 128, 0, s>>>(
++                        fqk->history, fqk->qkv, fqk->conv_w, fqk->hbuf, T, fqk->l2eps, 2 * HK);
++                }
+                 for (int64_t t0 = 0; t0 < T; t0 += GSB) {
+                     const int nch = (int) ((std::min<int64_t>(GSB, T - t0) + GCH - 1) / GCH);
+-                    gdn_tc_prep_kernel<<<dim3((unsigned) nch, HK), 256, kTcPrepSmem, s>>>(h, gate, beta, sc75.ti, sc75.te, sc75.sc, sc75.kq, sc75.pi, t0, T);
++                    if (fqk != nullptr)
++                        gdn_tc_prep_fused_qk_kernel<3><<<dim3((unsigned) nch, HK), 256, kTcPrepSmem, s>>>(gate, beta, sc75.ti, sc75.te, sc75.sc, sc75.kq, sc75.pi, t0, T, fqk->qkv, fqk->conv_w, fqk->history, fqk->l2eps);
++                    else
++                        gdn_tc_prep_kernel<<<dim3((unsigned) nch, HK), 256, kTcPrepSmem, s>>>(h, gate, beta, sc75.ti, sc75.te, sc75.sc, sc75.kq, sc75.pi, t0, T);
+                     gdn_tc_scan_sm75_kernel<3, 4><<<HV * 4, (GTC_CW8 / 4) * 32, kTcScanSmemSm75<4>, s>>>(state, h, sc75.ti, sc75.te, sc75.sc, sc75.kq, sc75.pi, y, t0, nch, T);
+                 }
++                if (fqk != nullptr) {
++                    gdn_conv_hist_kernel<<<(unsigned) ((C + 127) / 128), 128, 0, s>>>(fqk->history, fqk->qkv, T);
++                }
+                 return cudaSuccess;
+             }
+         } else {
+@@ -3263,43 +3274,52 @@ __global__ void __launch_bounds__(QTH) gdn_rec_quad2c_kernel(float* __restrict__
+         const int64_t t0 = c * HT;
+         const int nt = (int) (T - t0 < HT ? T - t0 : HT);
+         for (int tt = 0; tt < nt; ++tt) {
+-            float k[32], q[32];
++            float k[32];
+             {
+                 const float4* k4 = reinterpret_cast<const float4*>(&sqk[b][tt][1][g * QRS]);
+-                const float4* q4 = reinterpret_cast<const float4*>(&sqk[b][tt][0][g * QRS]);
+ #pragma unroll
+                 for (int j = 0; j < 8; ++j) {
+-                    const float4 kk = k4[j], qq = q4[j];
++                    const float4 kk = k4[j];
+                     k[4 * j] = kk.x; k[4 * j + 1] = kk.y; k[4 * j + 2] = kk.z; k[4 * j + 3] = kk.w;
+-                    q[4 * j] = qq.x; q[4 * j + 1] = qq.y; q[4 * j + 2] = qq.z; q[4 * j + 3] = qq.w;
+                 }
+             }
+             const float g_exp = __expf(sgb[b][0][tt]);
+             float kv0 = 0.0f, kv1 = 0.0f;
+ #pragma unroll
+             for (int r = 0; r < 32; ++r) { kv0 = fmaf(s0[r], k[r], kv0); kv1 = fmaf(s1[r], k[r], kv1); }
+-            const float a0 = __shfl_sync(0xffffffffu, kv0, src0), a1 = __shfl_sync(0xffffffffu, kv0, src0 + 8),
+-                        a2 = __shfl_sync(0xffffffffu, kv0, src0 + 16), a3 = __shfl_sync(0xffffffffu, kv0, src0 + 24);
+-            const float b0 = __shfl_sync(0xffffffffu, kv1, src0), b1 = __shfl_sync(0xffffffffu, kv1, src0 + 8),
+-                        b2 = __shfl_sync(0xffffffffu, kv1, src0 + 16), b3 = __shfl_sync(0xffffffffu, kv1, src0 + 24);
+-            const float kvc0 = a0 + a1 + a2 + a3, kvc1 = b0 + b1 + b2 + b3;
++            kv0 += __shfl_xor_sync(0xffffffffu, kv0, 8);
++            kv0 += __shfl_xor_sync(0xffffffffu, kv0, 16);
++            kv1 += __shfl_xor_sync(0xffffffffu, kv1, 8);
++            kv1 += __shfl_xor_sync(0xffffffffu, kv1, 16);
++            const float kvc0 = kv0, kvc1 = kv1;
+             const float cbt = sgb[b][1][tt];
+             const float d0 = (sv[b][tt][cl0] - g_exp * kvc0) * cbt, d1 = (sv[b][tt][cl1] - g_exp * kvc1) * cbt;
+             float o0 = 0.0f, o1 = 0.0f;
+-#pragma unroll
+-            for (int r = 0; r < 32; ++r) {
+-                s0[r] = fmaf(g_exp, s0[r], k[r] * d0);
+-                s1[r] = fmaf(g_exp, s1[r], k[r] * d1);
+-                o0 = fmaf(s0[r], q[r], o0);
+-                o1 = fmaf(s1[r], q[r], o1);
++            const float4* q4 = reinterpret_cast<const float4*>(&sqk[b][tt][0][g * QRS]);
++#pragma unroll
++            for (int j = 0; j < 8; ++j) {
++                const float4 qq = q4[j];
++                const int r = 4 * j;
++                s0[r + 0] = fmaf(g_exp, s0[r + 0], k[r + 0] * d0);
++                s1[r + 0] = fmaf(g_exp, s1[r + 0], k[r + 0] * d1);
++                o0 = fmaf(s0[r + 0], qq.x, o0); o1 = fmaf(s1[r + 0], qq.x, o1);
++                s0[r + 1] = fmaf(g_exp, s0[r + 1], k[r + 1] * d0);
++                s1[r + 1] = fmaf(g_exp, s1[r + 1], k[r + 1] * d1);
++                o0 = fmaf(s0[r + 1], qq.y, o0); o1 = fmaf(s1[r + 1], qq.y, o1);
++                s0[r + 2] = fmaf(g_exp, s0[r + 2], k[r + 2] * d0);
++                s1[r + 2] = fmaf(g_exp, s1[r + 2], k[r + 2] * d1);
++                o0 = fmaf(s0[r + 2], qq.z, o0); o1 = fmaf(s1[r + 2], qq.z, o1);
++                s0[r + 3] = fmaf(g_exp, s0[r + 3], k[r + 3] * d0);
++                s1[r + 3] = fmaf(g_exp, s1[r + 3], k[r + 3] * d1);
++                o0 = fmaf(s0[r + 3], qq.w, o0); o1 = fmaf(s1[r + 3], qq.w, o1);
+             }
+-            const float x0 = __shfl_sync(0xffffffffu, o0, src0), x1 = __shfl_sync(0xffffffffu, o0, src0 + 8),
+-                        x2 = __shfl_sync(0xffffffffu, o0, src0 + 16), x3 = __shfl_sync(0xffffffffu, o0, src0 + 24);
+-            const float y0 = __shfl_sync(0xffffffffu, o1, src0), y1 = __shfl_sync(0xffffffffu, o1, src0 + 8),
+-                        y2 = __shfl_sync(0xffffffffu, o1, src0 + 16), y3 = __shfl_sync(0xffffffffu, o1, src0 + 24);
++            o0 += __shfl_xor_sync(0xffffffffu, o0, 8);
++            o0 += __shfl_xor_sync(0xffffffffu, o0, 16);
++            o1 += __shfl_xor_sync(0xffffffffu, o1, 8);
++            o1 += __shfl_xor_sync(0xffffffffu, o1, 16);
+             if (g == 0) {
+-                oc_out[(t0 + tt) * HV * S + head * S + col0] = (x0 + x1 + x2 + x3) * rs_s;
+-                oc_out[(t0 + tt) * HV * S + head * S + col1] = (y0 + y1 + y2 + y3) * rs_s;
++                oc_out[(t0 + tt) * HV * S + head * S + col0] = o0 * rs_s;
++                oc_out[(t0 + tt) * HV * S + head * S + col1] = o1 * rs_s;
+             }
+         }
+     }
+diff --git a/engine/src/prefill/moe_fused_iq.cu b/engine/src/prefill/moe_fused_iq.cu
+index 5553adf4b..94c19c0e5 100644
+--- a/engine/src/prefill/moe_fused_iq.cu
++++ b/engine/src/prefill/moe_fused_iq.cu
+@@ -4214,7 +4214,7 @@ bool native_supported(int gu_type, int d_type) {
+             const DevInfo& d = dev_info();
+             return d.ok && d.kq && d.kqd && (!d.t75 || d.kqd) && d.occ_nt <= 0 && !d.ws;
+         }
+-        if (gu_type == T_IQ4_XS && d_type == T_Q4_K) {   // UD-IQ4_XS: the i-quant gate/up writes the code sums the Q4_K down's minimum reads (kKqDownGeo, above); the card class is the K-quant set's (d.kq)
++        if ((gu_type == T_Q4_K || gu_type == T_Q5_K || gu_type == T_IQ4_XS) && d_type == T_Q4_K) {   // UD-IQ4_XS / Q4_K_S: gate/up writes the code sums the Q4_K down's minimum reads (kKqDownGeo, above); the card class is the K-quant set's (d.kq)
+             const DevInfo& d = dev_info();
+             return d.ok && d.kq && d.kqd4 && !d.t75 && d.occ_nt <= 0 && !d.ws;
+         }
+@@ -4533,7 +4533,7 @@ void experts_native(const Batch& b, const NativeGeom& g, int n_expert, int64_t n
+ #endif
+ #if !defined(__HIPCC__)
+     // (d_covered_on says nothing for a K-quant down by itself: behind an i-quant gate/up it has no code sums to read, native_supported only takes it behind Q4_K / Q5_K)
+-    const bool kqd_pair = kKqDownGeo && d.kqd && ((g.gu_type == T_Q4_K || g.gu_type == T_Q5_K) && (g.d_type == T_Q5_K || g.d_type == T_Q6_K) || (g.gu_type == T_Q6_K && g.d_type == T_Q6_K && d.q6k) || (g.gu_type == T_IQ4_XS && g.d_type == T_Q4_K && d.kqd4));
++    const bool kqd_pair = kKqDownGeo && ((d.kqd && ((g.gu_type == T_Q4_K || g.gu_type == T_Q5_K) && (g.d_type == T_Q5_K || g.d_type == T_Q6_K) || (g.gu_type == T_Q6_K && g.d_type == T_Q6_K && d.q6k))) || (d.kqd4 && (g.gu_type == T_Q4_K || g.gu_type == T_Q5_K || g.gu_type == T_IQ4_XS) && g.d_type == T_Q4_K));
+ #else
+     constexpr bool kqd_pair = false;
+ #endif
+@@ -4962,7 +4962,7 @@ void experts_native(const Batch& b, const NativeGeom& g, int n_expert, int64_t n
+     if (g.gu_type == T_Q4_K || g.gu_type == T_Q5_K) {   // STRATA_PF_FUSED_KQ=1 (gu_covered / d_covered_on checked d.kq above); their own occupancy
+         const unsigned k_gu = (unsigned) std::min<int64_t>(tiles * (GU_ROWS_N / weight_rows(ww)), (int64_t) d.sms * d.occ_kq);
+         const unsigned k_d = (unsigned) std::min<int64_t>(tiles * (D_ROWS_N / weight_rows(ww)), (int64_t) d.sms * d.occ_kq);
+-        const bool kqd_down = kKqDownGeo && d.kqd && (g.d_type == T_Q5_K || g.d_type == T_Q6_K);   // the Q5_K / Q6_K down (STRATA_PF_FUSED_KQD)
++        const bool kqd_down = kKqDownGeo && ((d.kqd && (g.d_type == T_Q5_K || g.d_type == T_Q6_K)) || (d.kqd4 && g.d_type == T_Q4_K));   // the Q4_K / Q5_K / Q6_K down (STRATA_PF_FUSED_KQD)
+         if (g.d_type != T_Q5_1 && !(g.d_type == T_Q8_0 && d.kq8) && !kqd_down) {
+             std::fprintf(stderr, "prefill fused experts (native): K-quant gate/up with down type %d is not covered here\n", g.d_type);
+             std::exit(1);
+@@ -4972,9 +4972,10 @@ void experts_native(const Batch& b, const NativeGeom& g, int n_expert, int64_t n
+         dbg_sync(s, "gate/up", b, g.gu_type, g.d_type, n, n_expert, ww, k_gu);
+         if constexpr (kKqDownGeo) {
+             if (kqd_down) {   // a K-quant down row is walked in 256-value super-blocks (two a row at K = 512), reading the code sums the gate/up epilogue stored in H's spare bytes
+-                const unsigned kk = (unsigned) std::min<int64_t>(tiles * (D_ROWS_N / weight_rows(ww)), (int64_t) d.sms * (g.d_type == T_Q5_K ? d.occ_kqd5 : d.occ_kqd6));
+-                const bool d16 = g_dm16_want && (g.d_type == T_Q5_K ? d.dm16_q5k : d.dm16_q6k);
+-                if (g.d_type == T_Q5_K) launch<T_Q5_K, false>(ww, kk, b, g, tb, ha, src, nullptr, dm, s, d16);
++                const unsigned kk = (unsigned) std::min<int64_t>(tiles * (D_ROWS_N / weight_rows(ww)), (int64_t) d.sms * (g.d_type == T_Q4_K ? d.occ_kqd4 : g.d_type == T_Q5_K ? d.occ_kqd5 : d.occ_kqd6));
++                const bool d16 = g_dm16_want && (g.d_type == T_Q4_K ? d.dm16_q4k : g.d_type == T_Q5_K ? d.dm16_q5k : d.dm16_q6k);
++                if (g.d_type == T_Q4_K) launch<T_Q4_K, false>(ww, kk, b, g, tb, ha, src, nullptr, dm, s, d16);
++                else if (g.d_type == T_Q5_K) launch<T_Q5_K, false>(ww, kk, b, g, tb, ha, src, nullptr, dm, s, d16);
+                 else launch<T_Q6_K, false>(ww, kk, b, g, tb, ha, src, nullptr, dm, s, d16);
+                 if (d16) g_dm16_used = true;
+                 dbg_sync(s, "down", b, g.gu_type, g.d_type, n, n_expert, ww, kk);
+diff --git a/engine/src/program/generate.cpp b/engine/src/program/generate.cpp
+index 66e8342e7..d5ebbf226 100644
+--- a/engine/src/program/generate.cpp
++++ b/engine/src/program/generate.cpp
+@@ -15896,8 +15896,17 @@ int main(int argc, char** argv) {
+         return v != nullptr && v[0] == '1';
+     }();
+     const bool serve_share_pool = (o.batch <= 0 || share_batch_env) && !o.no_pool;
++    int64_t serve_resident_slots = (int64_t) xcache.slots();
++    if (!stages.empty()) {
++        serve_resident_slots = strata::prefill::share_rules::clamped_stage_slots(
++            (int64_t) xcache.slots(), stages.front()->lb, g.n_expert);
++        for (const auto& st : stages) {
++            serve_resident_slots += strata::prefill::share_rules::clamped_stage_slots(
++                (int64_t) st->cache.slots(), st->le - st->lb, g.n_expert);
++        }
++    }
+     bool serve_share_has_work = strata::prefill::share_rules::default_share_has_work(
+-        (int64_t) xcache.slots(), (int64_t) (g.n_layers * g.n_expert));   // #1595
++        serve_resident_slots, (int64_t) (g.n_layers * g.n_expert));   // #1595
+ #if defined(STRATA_USE_HIP) || defined(STRATA_USE_SYCL) || defined(__HIPCC__)
+     constexpr bool serve_share_cuda_build = false;
+ #else
+@@ -16669,7 +16678,7 @@ int main(int argc, char** argv) {
+         if (!share_has_work)
+             std::fprintf(stderr, "strata serve: every expert is in the GPU cache (%lld of %lld): the CPU prefill share has "
+                                  "nothing to take, so it is not armed by default (STRATA_PREFILL_CPU_SHARE=auto forces it)\n",
+-                         (long long) xcache.slots(), (long long) (g.n_layers * g.n_expert));
++                         (long long) serve_resident_slots, (long long) (g.n_layers * g.n_expert));
+         const bool share_layout = serve_share_layout;
+         if (share_pool && (share_layout || (!stages.empty() && o.batch <= 0)) && share_has_work && !share_default_ok()) {
+             share_has_work = false;   // H11: host memory gate refused the default share
+diff --git a/engine/tests/cuda/prefill_expert_paths_bench.cpp b/engine/tests/cuda/prefill_expert_paths_bench.cpp
+index 4d16d2dd8..f8efaaf59 100644
+--- a/engine/tests/cuda/prefill_expert_paths_bench.cpp
++++ b/engine/tests/cuda/prefill_expert_paths_bench.cpp
+@@ -680,7 +680,8 @@ const std::vector<Pair>& all_pairs() {
+         {GGML_TYPE_Q3_K, GGML_TYPE_IQ4_XS, "Q3_K / IQ4_XS"},     {GGML_TYPE_IQ4_XS, GGML_TYPE_Q4_K, "IQ4_XS / Q4_K"},
+         {GGML_TYPE_Q2_0, GGML_TYPE_Q2_K, "Q2_0 / Q2_K"},         {GGML_TYPE_Q3_K, GGML_TYPE_Q4_K, "Q3_K / Q4_K"},
+         {GGML_TYPE_Q3_K, GGML_TYPE_Q2_K, "Q3_K / Q2_K"},         {GGML_TYPE_Q2_K, GGML_TYPE_IQ4_XS, "Q2_K / IQ4_XS"},
+-        {GGML_TYPE_Q4_K, GGML_TYPE_Q4_K, "Q4_K / Q4_K"},         {GGML_TYPE_Q2_0, GGML_TYPE_Q4_K, "Q2_0 / Q4_K"},
++        {GGML_TYPE_Q4_K, GGML_TYPE_Q4_K, "Q4_K / Q4_K"},         {GGML_TYPE_Q5_K, GGML_TYPE_Q4_K, "Q5_K / Q4_K"},
++        {GGML_TYPE_Q2_0, GGML_TYPE_Q4_K, "Q2_0 / Q4_K"},
+         {GGML_TYPE_Q2_0, GGML_TYPE_Q3_K, "Q2_0 / Q3_K"},         {GGML_TYPE_Q3_K, GGML_TYPE_Q2_0, "Q3_K / Q2_0"},
+         {GGML_TYPE_Q5_K, GGML_TYPE_Q2_K, "Q5_K / Q2_K"},         {GGML_TYPE_IQ4_XS, GGML_TYPE_Q3_K, "IQ4_XS / Q3_K"},
+         {GGML_TYPE_Q4_K, GGML_TYPE_IQ4_XS, "Q4_K / IQ4_XS"},     {GGML_TYPE_Q2_K, GGML_TYPE_Q2_0, "Q2_K / Q2_0"},
+diff --git a/engine/tests/cuda/prefill_fused_iq_test.cpp b/engine/tests/cuda/prefill_fused_iq_test.cpp
+index 59e5fb875..be4618b54 100644
+--- a/engine/tests/cuda/prefill_fused_iq_test.cpp
++++ b/engine/tests/cuda/prefill_fused_iq_test.cpp
+@@ -1183,6 +1183,8 @@ int main(int argc, char** argv) {
+             // UD-Q6_K_XL's layers (and UD-Q5_K_XL's one Q6_K layer): STRATA_PF_FUSED_Q6K=1 on CUDA sm_80+ (opt-in); MMQ = the K-quant library.
+             // Named with "+" so the _kq entry's --only="K / Q" does not take it
+             {GGML_TYPE_Q6_K, GGML_TYPE_Q8_0, "Q6_K + Q8_0"},
++            // q4_lite (kKqDownGeo, STRATA_PF_FUSED_KQD): Q4_K / Q5_K gate/up with Q4_K down. Named with "+" so _kq's --only="K / Q" does not take them on non-q4_lite builds
++            {GGML_TYPE_Q4_K, GGML_TYPE_Q4_K, "Q4_K + Q4_K"},       {GGML_TYPE_Q5_K, GGML_TYPE_Q4_K, "Q5_K + Q4_K"},
+             // Gyro-S (TQK6 gate/up, TQK7 down) and Gyro-M (TQ2_T both): STRATA_PF_FUSED_TQ=1 on CUDA sm_80+ (opt-in); MMQ = the overlay's trellis
+             // instances; the ids are agentionai's (the pinned ggml.h has no enumerators for them)
+             {(ggml_type) 145, (ggml_type) 146, "TQK6 + TQK7"},       {(ggml_type) 144, (ggml_type) 144, "TQ2_T + TQ2_T"},
+diff --git a/engine/tests/prefill/share_rules_test.cpp b/engine/tests/prefill/share_rules_test.cpp
+index 4ceaa805d..c533416af 100644
+--- a/engine/tests/prefill/share_rules_test.cpp
++++ b/engine/tests/prefill/share_rules_test.cpp
+@@ -19,6 +19,24 @@ int main() {
+     CHECK(default_share_has_work(100000, 0));              // total unknown: keep today's behaviour
+     static_assert(!default_share_has_work(10, 10), "constexpr");
+ 
++    // Multi-GPU layer split: sum per-stage resident slots clamped to each stage's layer range
++    {
++        using strata::prefill::share_rules::clamped_stage_slots;
++        const int64_t q4_pairs = 40 * 256;
++        // 2-GPU split (layers 0-23 on GPU0 = 6144, layers 24-39 on GPU1 = 4096): 100% resident
++        const int64_t full_split = clamped_stage_slots(6144, 24, 256) + clamped_stage_slots(4096, 16, 256);
++        CHECK(full_split == q4_pairs && !default_share_has_work(full_split, q4_pairs));
++        // Stage 1 misses 1 expert: share still has work
++        const int64_t one_miss = clamped_stage_slots(6144, 24, 256) + clamped_stage_slots(4095, 16, 256);
++        CHECK(one_miss == q4_pairs - 1 && default_share_has_work(one_miss, q4_pairs));
++        // Spare slots on stage 0 must NOT mask misses on stage 1
++        const int64_t spare_on_s0 = clamped_stage_slots(7000, 24, 256) + clamped_stage_slots(3500, 16, 256);
++        CHECK(spare_on_s0 == 6144 + 3500 && default_share_has_work(spare_on_s0, q4_pairs));
++        // Zero / negative edge cases
++        CHECK(clamped_stage_slots(0, 24, 256) == 0 && clamped_stage_slots(-1, 24, 256) == 0 && clamped_stage_slots(6144, 0, 256) == 0);
++        static_assert(clamped_stage_slots(7000, 24, 256) == 6144, "constexpr");
++    }
++
+     // BW-MEASURE E25: the default limit is 3,072 tokens, 1,024 for a class that keeps the old one
+     CHECK(strata::prefill::share_rules::default_share_limit() == 3072);
+     CHECK(strata::prefill::share_rules::default_share_limit(true) == strata::prefill::share_rules::kShareLimitNew);
+diff --git a/terminal/tools/test_setup_build_archs.py b/terminal/tools/test_setup_build_archs.py
+index 930f0ac45..55e1f85cd 100644
+--- a/terminal/tools/test_setup_build_archs.py
++++ b/terminal/tools/test_setup_build_archs.py
+@@ -2,9 +2,11 @@
+ 
+     python -m unittest tools.test_setup_build_archs
+ """
++import os
+ import sys
+ import unittest
+ from pathlib import Path
++from unittest import mock
+ 
+ ROOT = Path(__file__).resolve().parents[1]
+ sys.path.insert(0, str(ROOT))
+@@ -23,8 +25,12 @@ class BuildArchs(unittest.TestCase):
+     def test_one_card_stays_one_architecture(self):
+         self.assertEqual(setup.local_build_archs([89], [card(0, 89, 24)]), [89])
+ 
+-    def test_a_card_older_than_sm75_is_left_out(self):
+-        self.assertEqual(setup.local_build_archs([86], [card(0, 86), card(1, 61)]), [86])
++    @mock.patch.object(setup, "OLD_GPUS", None)
++    def test_a_pascal_card_is_only_included_with_opt_in(self):
++        found = [card(0, 86), card(1, 61)]
++        for opt_in, expected in (("", [86]), ("1", [61, 86])):
++            with self.subTest(opt_in=opt_in), mock.patch.dict(os.environ, {"STRATA_EXPERIMENTAL_SM60": opt_in}):
++                self.assertEqual(setup.local_build_archs([86], found), expected)
+ 
+     def test_no_card_answer_keeps_the_given_ones(self):
+         self.assertEqual(setup.local_build_archs([75, 86], []), [75, 86])
+diff --git a/terminal/tools/test_setup_component_start.py b/terminal/tools/test_setup_component_start.py
+index e9104db23..83b86858b 100644
+--- a/terminal/tools/test_setup_component_start.py
++++ b/terminal/tools/test_setup_component_start.py
+@@ -42,7 +42,8 @@ class ComponentStart(unittest.TestCase):
+             st.enter_context(mock.patch.object(setup, "split_budget", return_value=False))
+             st.enter_context(mock.patch.object(setup, "split_mmap", return_value=False))
+             st.enter_context(mock.patch.object(setup, "recommend_remote_expert_opt"))
+-            st.enter_context(mock.patch.object(setup, "old_gpus_opt_in", return_value=[]))
++            st.enter_context(mock.patch.object(setup, "OLD_GPUS", None))
++            st.enter_context(mock.patch.object(setup, "old_gpus_opt_in", return_value=None))
+             for name in ("engine_runs_on", "engine_archs_hip", "hip_runtime_beside_exe"):
+                 st.enter_context(mock.patch.object(setup, name, side_effect=AssertionError("legacy engine lookup: " + name)))
+             self.server = st.enter_context(mock.patch.object(setup.subprocess, "call", return_value=0))

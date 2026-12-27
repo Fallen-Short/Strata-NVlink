@@ -1,0 +1,80 @@
+diff --git a/engine/include/strata/prefill/share_rules.hpp b/engine/include/strata/prefill/share_rules.hpp
+index e7fc6814496..b1efe7957c5 100644
+--- a/engine/include/strata/prefill/share_rules.hpp
++++ b/engine/include/strata/prefill/share_rules.hpp
+@@ -103,6 +103,14 @@ constexpr bool default_share_has_work(int64_t resident_slots, int64_t total_pair
+     return total_pairs <= 0 || resident_slots < total_pairs;
+ }
+ 
++/// Clamp one stage's live cache slots to the number of expert pairs in the layers that stage owns.
++/// Prevents spare slots on one GPU stage from masking misses on another stage in a multi-GPU layer split.
++constexpr int64_t clamped_stage_slots(int64_t stage_slots, int64_t stage_layers, int64_t n_expert) {
++    if (stage_slots <= 0 || stage_layers <= 0 || n_expert <= 0) return 0;
++    const int64_t stage_pairs = stage_layers * n_expert;
++    return stage_slots < stage_pairs ? stage_slots : stage_pairs;
++}
++
+ // ---- which card layouts arm the default share (BW-F, two 16 GB cards) ----
+ // Until 0.2.16 the default share was armed on one card only: a layer split left every prompt chunk below the staged-chunk limit to stream its experts over PCIe on each stage in turn, although
+ // the stages already take the pool one at a time (prefill.cpp g_cpu_pool_busy).  Two RTX 5060 Ti 16 GB (PCIe 4.0 x8, 14.3 GB/s each, EPYC 7K62 with 48 cores, UD-Q4_K_XL, DFlash2, layer split auto K = 24),
+diff --git a/engine/src/program/generate.cpp b/engine/src/program/generate.cpp
+index 6aedc6fcc3f..b27f4eabaa5 100644
+--- a/engine/src/program/generate.cpp
++++ b/engine/src/program/generate.cpp
+@@ -15765,8 +15765,17 @@ int main(int argc, char** argv) {
+         return v != nullptr && v[0] == '1';
+     }();
+     const bool serve_share_pool = (o.batch <= 0 || share_batch_env) && !o.no_pool;
++    int64_t serve_resident_slots = (int64_t) xcache.slots();
++    if (!stages.empty()) {
++        serve_resident_slots = strata::prefill::share_rules::clamped_stage_slots(
++            (int64_t) xcache.slots(), stages.front()->lb, g.n_expert);
++        for (const auto& st : stages) {
++            serve_resident_slots += strata::prefill::share_rules::clamped_stage_slots(
++                (int64_t) st->cache.slots(), st->le - st->lb, g.n_expert);
++        }
++    }
+     bool serve_share_has_work = strata::prefill::share_rules::default_share_has_work(
+-        (int64_t) xcache.slots(), (int64_t) (g.n_layers * g.n_expert));   // #1595
++        serve_resident_slots, (int64_t) (g.n_layers * g.n_expert));   // #1595
+ #if defined(STRATA_USE_HIP) || defined(STRATA_USE_SYCL) || defined(__HIPCC__)
+     constexpr bool serve_share_cuda_build = false;
+ #else
+@@ -16433,7 +16442,7 @@ int main(int argc, char** argv) {
+         if (!share_has_work)
+             std::fprintf(stderr, "strata serve: every expert is in the GPU cache (%lld of %lld): the CPU prefill share has "
+                                  "nothing to take, so it is not armed by default (STRATA_PREFILL_CPU_SHARE=auto forces it)\n",
+-                         (long long) xcache.slots(), (long long) (g.n_layers * g.n_expert));
++                         (long long) serve_resident_slots, (long long) (g.n_layers * g.n_expert));
+         const bool share_layout = serve_share_layout;
+         if (share_pool && (share_layout || (!stages.empty() && o.batch <= 0)) && share_has_work && !share_default_ok()) {
+             share_has_work = false;   // H11: host memory gate refused the default share
+diff --git a/engine/tests/prefill/share_rules_test.cpp b/engine/tests/prefill/share_rules_test.cpp
+index 4ceaa805dd0..c533416af73 100644
+--- a/engine/tests/prefill/share_rules_test.cpp
++++ b/engine/tests/prefill/share_rules_test.cpp
+@@ -19,6 +19,24 @@ int main() {
+     CHECK(default_share_has_work(100000, 0));              // total unknown: keep today's behaviour
+     static_assert(!default_share_has_work(10, 10), "constexpr");
+ 
++    // Multi-GPU layer split: sum per-stage resident slots clamped to each stage's layer range
++    {
++        using strata::prefill::share_rules::clamped_stage_slots;
++        const int64_t q4_pairs = 40 * 256;
++        // 2-GPU split (layers 0-23 on GPU0 = 6144, layers 24-39 on GPU1 = 4096): 100% resident
++        const int64_t full_split = clamped_stage_slots(6144, 24, 256) + clamped_stage_slots(4096, 16, 256);
++        CHECK(full_split == q4_pairs && !default_share_has_work(full_split, q4_pairs));
++        // Stage 1 misses 1 expert: share still has work
++        const int64_t one_miss = clamped_stage_slots(6144, 24, 256) + clamped_stage_slots(4095, 16, 256);
++        CHECK(one_miss == q4_pairs - 1 && default_share_has_work(one_miss, q4_pairs));
++        // Spare slots on stage 0 must NOT mask misses on stage 1
++        const int64_t spare_on_s0 = clamped_stage_slots(7000, 24, 256) + clamped_stage_slots(3500, 16, 256);
++        CHECK(spare_on_s0 == 6144 + 3500 && default_share_has_work(spare_on_s0, q4_pairs));
++        // Zero / negative edge cases
++        CHECK(clamped_stage_slots(0, 24, 256) == 0 && clamped_stage_slots(-1, 24, 256) == 0 && clamped_stage_slots(6144, 0, 256) == 0);
++        static_assert(clamped_stage_slots(7000, 24, 256) == 6144, "constexpr");
++    }
++
+     // BW-MEASURE E25: the default limit is 3,072 tokens, 1,024 for a class that keeps the old one
+     CHECK(strata::prefill::share_rules::default_share_limit() == 3072);
+     CHECK(strata::prefill::share_rules::default_share_limit(true) == strata::prefill::share_rules::kShareLimitNew);

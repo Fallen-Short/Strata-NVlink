@@ -1,0 +1,54 @@
+diff --git a/engine/src/nemochonk/ncx/ncx_expert_grouped.inc b/engine/src/nemochonk/ncx/ncx_expert_grouped.inc
+index a0a9bc96aa2..76225a0a593 100644
+--- a/engine/src/nemochonk/ncx/ncx_expert_grouped.inc
++++ b/engine/src/nemochonk/ncx/ncx_expert_grouped.inc
+@@ -258,15 +258,15 @@ static bool launch_expert_pairs_grouped(const ExpDesc* tab, const int* d_ids, co
+     // that made the same pair TF32 in one run and dp4a in another (plain vs drafted prefill, golden md5). Rows of the call decide: chunks of >= 32 rows only, never decode windows.
+     const bool dp4a = g_grouped_dp4a && sc.aq && sc.as;
+     if ((!g_grouped_on && !dp4a) || g_cur_T < NCX_GROUPED_MIN_T || np < 1 || np > (1 << 20) || g_expert_mode != 0) return false;
++    int gdev = 0;
++    if (cudaGetDevice(&gdev) != cudaSuccess) return false;
+ #if !defined(STRATA_USE_HIP)
+-    const bool bw_path = !dp4a && g_bw_on && sc.aq != nullptr && sc.as != nullptr;
++    const bool bw_path = !dp4a && gdev == g_bw_device && sc.aq != nullptr && sc.as != nullptr;
+     const bool i8_path = !dp4a && !bw_path && g_grouped_i8 > 0 && sc.aq != nullptr && sc.as != nullptr;
+     if (!dp4a && !bw_path && !i8_path && (sc.a == nullptr || sc.h == nullptr)) return false;
+ #else
+     if (sc.a == nullptr || sc.h == nullptr) return false;
+ #endif
+-    int gdev = 0;
+-    cudaGetDevice(&gdev);
+     gdev &= 15;
+     GroupedScratch& gs = g_gs[gdev];
+     const int need2 = 512 + (np + NCX_GPC - 1) / NCX_GPC;
+diff --git a/engine/src/nemochonk/ncx/ncx_kernels.cu b/engine/src/nemochonk/ncx/ncx_kernels.cu
+index 0c2ea3314e8..c7fc3973c91 100644
+--- a/engine/src/nemochonk/ncx/ncx_kernels.cu
++++ b/engine/src/nemochonk/ncx/ncx_kernels.cu
+@@ -434,7 +434,7 @@ static int g_cur_T = 0;  // sp-moe: token rows of the forward call that launches
+ #define NCX_GROUPED_MIN_T 32
+ static int g_grouped_dp4a = 0;
+ static int g_grouped_on = 0;  // set from the arch table (set_grouped_prefill)
+-static int g_bw_on = 0;       // sp-pp-bw: sm_120 block-scaled MXFP4 experts in the grouped prefill path (set_bw_experts; needs the sm_120a image)
++static int g_bw_device = -1;  // Only the device that passed k_bw_feat may use the sm_120a grouped kernels.
+ static int g_bw_x2 = 0;       // M2: 0 = 1-plane MXFP8 (BT4=96, 2 CTAs/SM); set_bw_experts sets 1 unless NCX_BW_X2=0
+ #include "ncx_expert_grouped.inc"  // NVIDIA: TF32 / INT8 / sm_120 block-scaled mma.sync experts; AMD: INT8/f16 WMMA & RDNA2 fdot2 experts (ncx_expert_grouped_hip.inc)
+ #if defined(STRATA_USE_HIP)
+@@ -451,7 +451,7 @@ void set_grouped_dp4a(int mode) { g_grouped_dp4a = mode; }
+ void set_grouped_prefill(bool on) { g_grouped_on = on ? 1 : 0; }
+ void set_grouped_i8(int mode) { g_grouped_i8 = mode; }
+ void set_bw_experts(bool on) {
+-    g_bw_on = 0;
++    g_bw_device = -1;
+     if (!on) return;
+ #if !defined(STRATA_USE_HIP)
+     int dev = 0, major = 0, minor = 0, flag = 0;
+@@ -469,7 +469,7 @@ void set_bw_experts(bool on) {
+     }
+     std::fprintf(stderr, "[ncx] BW experts (sm_120a block-scaled MXFP4 MMA): %s\n", flag == 1 ? "on" : "off (no sm_120a image)");
+     if (flag != 1) return;
+-    g_bw_on = 1;
++    g_bw_device = dev;
+     g_bw_x2 = std::getenv("NCX_BW_X2") ? std::atoi(std::getenv("NCX_BW_X2")) : 1;
+ #endif
+ }

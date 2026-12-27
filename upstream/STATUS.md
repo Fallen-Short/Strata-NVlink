@@ -1,0 +1,24 @@
+# Upstream tracking
+
+States checked with `gh` on **2026-12-27** (`gh pr view <n> --repo Niko1221/Strata --json number,state,mergedAt`).
+Re-run before pasting any draft — a merge or a rebased base changes what the post should say.
+
+| PR | title (short) | author | state | our relation | draft | posted |
+|---|---|---|---|---|---|---|
+| [#10671](https://github.com/Niko1221/Strata/pull/10671) | ncx: pin h_lat/h_ycpu, restrict f16tc to sm_70, improve pool staging | @oberdfr | OPEN | **makes `NCX_PP_STAGE=64` mandatory on 16 GB cards**; −20.8 % 16K prefill unpinned | `DRAFT-10671-pp-begin-staging.md` | — |
+| [#11306](https://github.com/Niko1221/Strata/pull/11306) | ncx: sm_70 FP16 WMMA grouped expert kernels | @aleesposito85 | OPEN | adopted (Batch 1) | `DRAFT-11306-07-08-volta-validation.md` | — |
+| [#11307](https://github.com/Niko1221/Strata/pull/11307) | ncx: sm_70 GDP prompt-scan kernels | @aleesposito85 | OPEN | adopted (Batch 1) | same file, lead-in B | — |
+| [#11308](https://github.com/Niko1221/Strata/pull/11308) | ncx: sm_70 FP16 WMMA attention/indexer/top-k | @aleesposito85 | OPEN | adopted (Batch 1) | same file, lead-in C | — |
+| [#11085](https://github.com/Niko1221/Strata/pull/11085) | CUDA: opt-in `STRATA_HC_FAST` hyper-connection read | — | OPEN | measured, **no serve-side gain**, kept opt-in | none (nothing to add beyond §9.12) | — |
+| [#11172](https://github.com/Niko1221/Strata/pull/11172) | ncx: opt-in peer-side sum of expert rows (`NCX_PEER_SUM=1`) | @Sugoi-TI | OPEN | **not tested** (Batch 3 not attempted) | *deliberately not drafted — no data* | — |
+| #10842 | prefill: sum per-stage resident slots (shared engine share rules) | @sora2005-dev | OPEN | in Batch 0, unrelated to the pin | none needed | — |
+
+## Ground rules for posting
+
+1. Numbers only from `docs/REPORT.md`; every claim there carries its arm name and JSON path, so a maintainer can
+   ask for the artifact and we can produce it.
+2. Say what the rig **cannot** speak to (no 3090, no Windows, no `--layer-split`, ncx engine only — Qwen users see
+   nothing from Batch 1) instead of letting them infer it.
+3. Never post an attribution we have not verified mechanically. (We published a correction to ourselves for
+   exactly this: the `NCX_PP_STAGE` pin was attributed to #10842 for two days; it is #10671's `pp_begin` hunk.)
+4. Post as a comment, not a review; offer to re-test on a newer base rather than request a merge decision.

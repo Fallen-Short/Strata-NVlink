@@ -1,0 +1,72 @@
+diff --git a/engine/src/prefill/moe_fused_iq.cu b/engine/src/prefill/moe_fused_iq.cu
+index 5553adf4b97..94c19c0e553 100644
+--- a/engine/src/prefill/moe_fused_iq.cu
++++ b/engine/src/prefill/moe_fused_iq.cu
+@@ -4214,7 +4214,7 @@ bool native_supported(int gu_type, int d_type) {
+             const DevInfo& d = dev_info();
+             return d.ok && d.kq && d.kqd && (!d.t75 || d.kqd) && d.occ_nt <= 0 && !d.ws;
+         }
+-        if (gu_type == T_IQ4_XS && d_type == T_Q4_K) {   // UD-IQ4_XS: the i-quant gate/up writes the code sums the Q4_K down's minimum reads (kKqDownGeo, above); the card class is the K-quant set's (d.kq)
++        if ((gu_type == T_Q4_K || gu_type == T_Q5_K || gu_type == T_IQ4_XS) && d_type == T_Q4_K) {   // UD-IQ4_XS / Q4_K_S: gate/up writes the code sums the Q4_K down's minimum reads (kKqDownGeo, above); the card class is the K-quant set's (d.kq)
+             const DevInfo& d = dev_info();
+             return d.ok && d.kq && d.kqd4 && !d.t75 && d.occ_nt <= 0 && !d.ws;
+         }
+@@ -4533,7 +4533,7 @@ void experts_native(const Batch& b, const NativeGeom& g, int n_expert, int64_t n
+ #endif
+ #if !defined(__HIPCC__)
+     // (d_covered_on says nothing for a K-quant down by itself: behind an i-quant gate/up it has no code sums to read, native_supported only takes it behind Q4_K / Q5_K)
+-    const bool kqd_pair = kKqDownGeo && d.kqd && ((g.gu_type == T_Q4_K || g.gu_type == T_Q5_K) && (g.d_type == T_Q5_K || g.d_type == T_Q6_K) || (g.gu_type == T_Q6_K && g.d_type == T_Q6_K && d.q6k) || (g.gu_type == T_IQ4_XS && g.d_type == T_Q4_K && d.kqd4));
++    const bool kqd_pair = kKqDownGeo && ((d.kqd && ((g.gu_type == T_Q4_K || g.gu_type == T_Q5_K) && (g.d_type == T_Q5_K || g.d_type == T_Q6_K) || (g.gu_type == T_Q6_K && g.d_type == T_Q6_K && d.q6k))) || (d.kqd4 && (g.gu_type == T_Q4_K || g.gu_type == T_Q5_K || g.gu_type == T_IQ4_XS) && g.d_type == T_Q4_K));
+ #else
+     constexpr bool kqd_pair = false;
+ #endif
+@@ -4962,7 +4962,7 @@ void experts_native(const Batch& b, const NativeGeom& g, int n_expert, int64_t n
+     if (g.gu_type == T_Q4_K || g.gu_type == T_Q5_K) {   // STRATA_PF_FUSED_KQ=1 (gu_covered / d_covered_on checked d.kq above); their own occupancy
+         const unsigned k_gu = (unsigned) std::min<int64_t>(tiles * (GU_ROWS_N / weight_rows(ww)), (int64_t) d.sms * d.occ_kq);
+         const unsigned k_d = (unsigned) std::min<int64_t>(tiles * (D_ROWS_N / weight_rows(ww)), (int64_t) d.sms * d.occ_kq);
+-        const bool kqd_down = kKqDownGeo && d.kqd && (g.d_type == T_Q5_K || g.d_type == T_Q6_K);   // the Q5_K / Q6_K down (STRATA_PF_FUSED_KQD)
++        const bool kqd_down = kKqDownGeo && ((d.kqd && (g.d_type == T_Q5_K || g.d_type == T_Q6_K)) || (d.kqd4 && g.d_type == T_Q4_K));   // the Q4_K / Q5_K / Q6_K down (STRATA_PF_FUSED_KQD)
+         if (g.d_type != T_Q5_1 && !(g.d_type == T_Q8_0 && d.kq8) && !kqd_down) {
+             std::fprintf(stderr, "prefill fused experts (native): K-quant gate/up with down type %d is not covered here\n", g.d_type);
+             std::exit(1);
+@@ -4972,9 +4972,10 @@ void experts_native(const Batch& b, const NativeGeom& g, int n_expert, int64_t n
+         dbg_sync(s, "gate/up", b, g.gu_type, g.d_type, n, n_expert, ww, k_gu);
+         if constexpr (kKqDownGeo) {
+             if (kqd_down) {   // a K-quant down row is walked in 256-value super-blocks (two a row at K = 512), reading the code sums the gate/up epilogue stored in H's spare bytes
+-                const unsigned kk = (unsigned) std::min<int64_t>(tiles * (D_ROWS_N / weight_rows(ww)), (int64_t) d.sms * (g.d_type == T_Q5_K ? d.occ_kqd5 : d.occ_kqd6));
+-                const bool d16 = g_dm16_want && (g.d_type == T_Q5_K ? d.dm16_q5k : d.dm16_q6k);
+-                if (g.d_type == T_Q5_K) launch<T_Q5_K, false>(ww, kk, b, g, tb, ha, src, nullptr, dm, s, d16);
++                const unsigned kk = (unsigned) std::min<int64_t>(tiles * (D_ROWS_N / weight_rows(ww)), (int64_t) d.sms * (g.d_type == T_Q4_K ? d.occ_kqd4 : g.d_type == T_Q5_K ? d.occ_kqd5 : d.occ_kqd6));
++                const bool d16 = g_dm16_want && (g.d_type == T_Q4_K ? d.dm16_q4k : g.d_type == T_Q5_K ? d.dm16_q5k : d.dm16_q6k);
++                if (g.d_type == T_Q4_K) launch<T_Q4_K, false>(ww, kk, b, g, tb, ha, src, nullptr, dm, s, d16);
++                else if (g.d_type == T_Q5_K) launch<T_Q5_K, false>(ww, kk, b, g, tb, ha, src, nullptr, dm, s, d16);
+                 else launch<T_Q6_K, false>(ww, kk, b, g, tb, ha, src, nullptr, dm, s, d16);
+                 if (d16) g_dm16_used = true;
+                 dbg_sync(s, "down", b, g.gu_type, g.d_type, n, n_expert, ww, kk);
+diff --git a/engine/tests/cuda/prefill_expert_paths_bench.cpp b/engine/tests/cuda/prefill_expert_paths_bench.cpp
+index 4d16d2dd8eb..f8efaaf5982 100644
+--- a/engine/tests/cuda/prefill_expert_paths_bench.cpp
++++ b/engine/tests/cuda/prefill_expert_paths_bench.cpp
+@@ -680,7 +680,8 @@ const std::vector<Pair>& all_pairs() {
+         {GGML_TYPE_Q3_K, GGML_TYPE_IQ4_XS, "Q3_K / IQ4_XS"},     {GGML_TYPE_IQ4_XS, GGML_TYPE_Q4_K, "IQ4_XS / Q4_K"},
+         {GGML_TYPE_Q2_0, GGML_TYPE_Q2_K, "Q2_0 / Q2_K"},         {GGML_TYPE_Q3_K, GGML_TYPE_Q4_K, "Q3_K / Q4_K"},
+         {GGML_TYPE_Q3_K, GGML_TYPE_Q2_K, "Q3_K / Q2_K"},         {GGML_TYPE_Q2_K, GGML_TYPE_IQ4_XS, "Q2_K / IQ4_XS"},
+-        {GGML_TYPE_Q4_K, GGML_TYPE_Q4_K, "Q4_K / Q4_K"},         {GGML_TYPE_Q2_0, GGML_TYPE_Q4_K, "Q2_0 / Q4_K"},
++        {GGML_TYPE_Q4_K, GGML_TYPE_Q4_K, "Q4_K / Q4_K"},         {GGML_TYPE_Q5_K, GGML_TYPE_Q4_K, "Q5_K / Q4_K"},
++        {GGML_TYPE_Q2_0, GGML_TYPE_Q4_K, "Q2_0 / Q4_K"},
+         {GGML_TYPE_Q2_0, GGML_TYPE_Q3_K, "Q2_0 / Q3_K"},         {GGML_TYPE_Q3_K, GGML_TYPE_Q2_0, "Q3_K / Q2_0"},
+         {GGML_TYPE_Q5_K, GGML_TYPE_Q2_K, "Q5_K / Q2_K"},         {GGML_TYPE_IQ4_XS, GGML_TYPE_Q3_K, "IQ4_XS / Q3_K"},
+         {GGML_TYPE_Q4_K, GGML_TYPE_IQ4_XS, "Q4_K / IQ4_XS"},     {GGML_TYPE_Q2_K, GGML_TYPE_Q2_0, "Q2_K / Q2_0"},
+diff --git a/engine/tests/cuda/prefill_fused_iq_test.cpp b/engine/tests/cuda/prefill_fused_iq_test.cpp
+index 59e5fb8753d..be4618b547a 100644
+--- a/engine/tests/cuda/prefill_fused_iq_test.cpp
++++ b/engine/tests/cuda/prefill_fused_iq_test.cpp
+@@ -1183,6 +1183,8 @@ int main(int argc, char** argv) {
+             // UD-Q6_K_XL's layers (and UD-Q5_K_XL's one Q6_K layer): STRATA_PF_FUSED_Q6K=1 on CUDA sm_80+ (opt-in); MMQ = the K-quant library.
+             // Named with "+" so the _kq entry's --only="K / Q" does not take it
+             {GGML_TYPE_Q6_K, GGML_TYPE_Q8_0, "Q6_K + Q8_0"},
++            // q4_lite (kKqDownGeo, STRATA_PF_FUSED_KQD): Q4_K / Q5_K gate/up with Q4_K down. Named with "+" so _kq's --only="K / Q" does not take them on non-q4_lite builds
++            {GGML_TYPE_Q4_K, GGML_TYPE_Q4_K, "Q4_K + Q4_K"},       {GGML_TYPE_Q5_K, GGML_TYPE_Q4_K, "Q5_K + Q4_K"},
+             // Gyro-S (TQK6 gate/up, TQK7 down) and Gyro-M (TQ2_T both): STRATA_PF_FUSED_TQ=1 on CUDA sm_80+ (opt-in); MMQ = the overlay's trellis
+             // instances; the ids are agentionai's (the pinned ggml.h has no enumerators for them)
+             {(ggml_type) 145, (ggml_type) 146, "TQK6 + TQK7"},       {(ggml_type) 144, (ggml_type) 144, "TQ2_T + TQ2_T"},

@@ -1,0 +1,314 @@
+diff --git a/engine/src/nemochonk/CMakeLists.txt b/engine/src/nemochonk/CMakeLists.txt
+index 4c2a3f537ae..0a5301c87be 100644
+--- a/engine/src/nemochonk/CMakeLists.txt
++++ b/engine/src/nemochonk/CMakeLists.txt
+@@ -281,6 +281,18 @@ elseif(NOT MSVC)
+ endif()
+ target_link_libraries(ncx PRIVATE ncx_cpuexp)
+ 
++add_executable(ncx_topk_test ncx/ncx_topk_test.cu ncx/ncx_kernels.cu)
++target_include_directories(ncx_topk_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/ncx ${CMAKE_CURRENT_SOURCE_DIR} ${_engine_root}/include)
++target_link_libraries(ncx_topk_test PRIVATE CUDA::cudart)
++target_compile_options(ncx_topk_test PRIVATE $<$<COMPILE_LANGUAGE:CUDA>:-O3 --expt-relaxed-constexpr>)
++if(_nc_target_cuda_archs)
++  set_target_properties(ncx_topk_test PROPERTIES CUDA_ARCHITECTURES "${_nc_target_cuda_archs}")
++endif()
++if(_nc_standalone OR STRATA_BUILD_TESTS)
++  add_test(NAME ncx_topk_test COMMAND ncx_topk_test)
++  set_tests_properties(ncx_topk_test PROPERTIES SKIP_RETURN_CODE 77)
++endif()
++
+ add_executable(ncx_cpu_expert_test ncx/ncx_cpu_expert_test.cpp ncx/ncx_kernels.cu ncx/ncx_pack.cpp)
+ target_include_directories(ncx_cpu_expert_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/ncx ${CMAKE_CURRENT_SOURCE_DIR})
+ target_link_libraries(ncx_cpu_expert_test PRIVATE ncx_cpuexp ncx_zstd CUDA::cudart)
+diff --git a/engine/src/nemochonk/ncx/ncx_kernels.cu b/engine/src/nemochonk/ncx/ncx_kernels.cu
+index 0c989292d32..39d38953866 100644
+--- a/engine/src/nemochonk/ncx/ncx_kernels.cu
++++ b/engine/src/nemochonk/ncx/ncx_kernels.cu
+@@ -1553,6 +1553,7 @@ void launch_topk_det(const float* scores, int stride, int32_t* topk_out, int pos
+ 
+ #include "ncx_gdp_prefill.cuh"
+ #include "ncx_dsa_prefill.cuh"
++#include "ncx_topk_par.cuh"
+ 
+ namespace ncx {
+ 
+@@ -2015,6 +2016,10 @@ void launch_topk_det_fast(const float* scores, int stride, int32_t* topk_out, in
+     dsapp::launch_topk_det_fast_impl(scores, stride, topk_out, pos_start, T, topk, st);
+ }
+ 
++bool launch_topk_par(const float* scores, int stride, int32_t* topk_out, int pos_start, int T, int topk, uint32_t* scratch, size_t scratch_words, cudaStream_t st) {
++    return dsapp::launch_topk_par(scores, stride, topk_out, pos_start, T, topk, scratch, scratch_words, st);
++}
++
+ bool launch_mqa_prefill_whole_row(const __nv_bfloat16* q, const __nv_bfloat16* k_cache, const __nv_bfloat16* v_cache,
+                                   const int32_t* sparse_idx, int topk, __nv_bfloat16* out,
+                                   int pos_start, int T, int n_heads, int sm_ver, cudaStream_t st) {
+diff --git a/engine/src/nemochonk/ncx/ncx_kernels.hpp b/engine/src/nemochonk/ncx/ncx_kernels.hpp
+index 5794ce1b8cf..ea140f31439 100644
+--- a/engine/src/nemochonk/ncx/ncx_kernels.hpp
++++ b/engine/src/nemochonk/ncx/ncx_kernels.hpp
+@@ -135,6 +135,7 @@ void launch_topk_det(const float* scores, int stride, int32_t* topk_out, int pos
+ bool launch_dsa_indexer_scores_fast(const __nv_bfloat16* q_idx, const __nv_bfloat16* w_idx,
+                                     const __nv_bfloat16* idx_k_cache, float* scores,
+                                     int pos_start, int T, int idx_heads, int idx_dim, int sm_ver, cudaStream_t st);
++bool launch_topk_par(const float* scores, int stride, int32_t* topk_out, int pos_start, int T, int topk, uint32_t* scratch, size_t scratch_words, cudaStream_t st);
+ void launch_topk_det_fast(const float* scores, int stride, int32_t* topk_out, int pos_start, int T, int topk, cudaStream_t st);
+ bool launch_mqa_prefill_whole_row(const __nv_bfloat16* q, const __nv_bfloat16* k_cache, const __nv_bfloat16* v_cache,
+                                   const int32_t* sparse_idx, int topk, __nv_bfloat16* out,
+diff --git a/engine/src/nemochonk/ncx/ncx_main.cu b/engine/src/nemochonk/ncx/ncx_main.cu
+index f50759d23a1..9de4918dcb2 100644
+--- a/engine/src/nemochonk/ncx/ncx_main.cu
++++ b/engine/src/nemochonk/ncx/ncx_main.cu
+@@ -4555,7 +4555,9 @@ void Engine::run_dsa(Dsa& d, int p0, int T, bool skip_wo) {
+                                     smv >= 80, det_topk);
+             }
+             if (det_topk) {
+-                if (topk_fast) ncx::launch_topk_det_fast(d_idx_scores, p0 + t0 + tc, d_idx_topk + (size_t)t0 * DSA_TOPK, p0 + t0, tc, DSA_TOPK, st);
++                if (topk_fast && T <= 8 && ncx::launch_topk_par(d_idx_scores, p0 + t0 + tc, d_idx_topk + (size_t)t0 * DSA_TOPK, p0 + t0, tc, DSA_TOPK,
++                                                               d_idx_topk_scratch, (size_t)2052 + (size_t)max_ctx, st)) {}
++                else if (topk_fast) ncx::launch_topk_det_fast(d_idx_scores, p0 + t0 + tc, d_idx_topk + (size_t)t0 * DSA_TOPK, p0 + t0, tc, DSA_TOPK, st);
+                 else ncx::launch_topk_det(d_idx_scores, p0 + t0 + tc, d_idx_topk + (size_t)t0 * DSA_TOPK, p0 + t0, tc, DSA_TOPK, st);
+             }
+         }
+diff --git a/engine/src/nemochonk/ncx/ncx_topk_par.cuh b/engine/src/nemochonk/ncx/ncx_topk_par.cuh
+new file mode 100644
+index 00000000000..ebd2a9a2096
+--- /dev/null
++++ b/engine/src/nemochonk/ncx/ncx_topk_par.cuh
+@@ -0,0 +1,144 @@
++#pragma once
++
++namespace ncx {
++namespace dsapp {
++
++constexpr int TKP_CHUNK = 4096, TKP_MAX_CHUNKS = 256, TKP_ROW_WORDS = 2048 + 8 + 2 * TKP_MAX_CHUNKS;
++
++template <int PASS>
++__global__ void k_tkp_hist(const float* __restrict__ scores, int stride, int pos_start, uint32_t* __restrict__ scratch) {
++    const int c = blockIdx.x, t = blockIdx.y, tid = threadIdx.x;
++    const int kv_len = pos_start + t + 1;
++    const int end = min((c + 1) * TKP_CHUNK, kv_len);
++    const float* s_row = scores + (size_t)t * stride;
++    uint32_t* row = scratch + (size_t)t * TKP_ROW_WORDS;
++    __shared__ uint32_t s_hist[2048];
++    for (int b = tid; b < 2048; b += 256) s_hist[b] = 0u;
++    __syncthreads();
++    const uint32_t pre = PASS == 0 ? 0u : row[2048];
++    for (int j = c * TKP_CHUNK + tid; j < end; j += 256) {
++        const uint32_t k = ord_u32(__ldg(s_row + j));
++        if (PASS == 0) atomicAdd(&s_hist[k >> 21], 1u);
++        else if (PASS == 1) { if ((k >> 21) == (pre >> 21)) atomicAdd(&s_hist[(k >> 10) & 0x7FFu], 1u); }
++        else { if ((k >> 10) == (pre >> 10)) atomicAdd(&s_hist[k & 0x3FFu], 1u); }
++    }
++    __syncthreads();
++    for (int b = tid; b < 2048; b += 256) if (s_hist[b]) atomicAdd(&row[b], s_hist[b]);
++}
++
++template <int PASS>
++__global__ void k_tkp_find(uint32_t* __restrict__ scratch, int topk) {
++    const int tid = threadIdx.x;
++    uint32_t* row = scratch + (size_t)blockIdx.x * TKP_ROW_WORDS;
++    __shared__ uint32_t s_hist[2048];
++    __shared__ uint32_t s_grp[256];
++    __shared__ uint32_t s_bin, s_rem, s_cnt;
++    for (int b = tid; b < 2048; b += 256) { s_hist[b] = row[b]; row[b] = 0u; }
++    __syncthreads();
++    find_bin_desc<PASS == 2 ? 1024 : 2048>(s_hist, s_grp, tid, PASS == 0 ? (uint32_t)topk : row[2049], s_bin, s_rem, s_cnt);
++    if (tid == 0) {
++        row[2048] = PASS == 0 ? (s_bin << 21) : (row[2048] | (PASS == 1 ? (s_bin << 10) : s_bin));
++        row[2049] = s_rem;
++    }
++}
++
++__global__ void k_tkp_count(const float* __restrict__ scores, int stride, int pos_start, uint32_t* __restrict__ scratch) {
++    const int c = blockIdx.x, t = blockIdx.y, tid = threadIdx.x;
++    const int end = min((c + 1) * TKP_CHUNK, pos_start + t + 1);
++    const float* s_row = scores + (size_t)t * stride;
++    uint32_t* row = scratch + (size_t)t * TKP_ROW_WORDS;
++    const uint32_t thresh = row[2048];
++    __shared__ uint32_t s_gt, s_eq;
++    if (tid == 0) { s_gt = 0u; s_eq = 0u; }
++    __syncthreads();
++    uint32_t gt = 0u, eq = 0u;
++    for (int j = c * TKP_CHUNK + tid; j < end; j += 256) {
++        const uint32_t k = ord_u32(__ldg(s_row + j));
++        gt += k > thresh;
++        eq += k == thresh;
++    }
++    if (gt) atomicAdd(&s_gt, gt);
++    if (eq) atomicAdd(&s_eq, eq);
++    __syncthreads();
++    if (tid == 0) { row[2056 + c] = s_gt; row[2056 + TKP_MAX_CHUNKS + c] = s_eq; }
++}
++
++__global__ void k_tkp_scan(uint32_t* __restrict__ scratch, int chunks) {
++    const int tid = threadIdx.x;
++    uint32_t* row = scratch + (size_t)blockIdx.x * TKP_ROW_WORDS;
++    __shared__ uint32_t s_gt[TKP_MAX_CHUNKS], s_eq[TKP_MAX_CHUNKS];
++    if (tid < chunks) { s_gt[tid] = row[2056 + tid]; s_eq[tid] = row[2056 + TKP_MAX_CHUNKS + tid]; }
++    __syncthreads();
++    if (tid == 0) {
++        const uint32_t need = row[2049];
++        uint32_t out = 0u, ties = 0u;
++        for (int c = 0; c < chunks; ++c) {
++            const uint32_t g = s_gt[c], q = s_eq[c];
++            s_gt[c] = out;
++            s_eq[c] = ties;
++            out += g + (ties < need ? min(q, need - ties) : 0u);
++            ties += q;
++        }
++    }
++    __syncthreads();
++    if (tid < chunks) { row[2056 + tid] = s_gt[tid]; row[2056 + TKP_MAX_CHUNKS + tid] = s_eq[tid]; }
++}
++
++__global__ void k_tkp_emit(const float* __restrict__ scores, int stride, int32_t* __restrict__ topk_out, int pos_start, int topk,
++                           const uint32_t* __restrict__ scratch) {
++    constexpr int EPT = TKP_CHUNK / 256;
++    const int c = blockIdx.x, t = blockIdx.y, tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
++    const int kv_len = pos_start + t + 1;
++    const float* s_row = scores + (size_t)t * stride;
++    const uint32_t* row = scratch + (size_t)t * TKP_ROW_WORDS;
++    int32_t* dst = topk_out + (size_t)t * topk;
++    const uint32_t thresh = row[2048], need = row[2049];
++    const uint32_t out0 = row[2056 + c], ties0 = row[2056 + TKP_MAX_CHUNKS + c];
++    __shared__ uint32_t s_w[8], s_o[8];
++    const int j0 = c * TKP_CHUNK + tid * EPT;
++    uint32_t sel = 0u, eq = 0u;
++    for (int m = 0; m < EPT; ++m) {
++        if (j0 + m >= kv_len) break;
++        const uint32_t k = ord_u32(__ldg(s_row + j0 + m));
++        if (k > thresh) sel |= 1u << m;
++        else if (k == thresh) eq |= 1u << m;
++    }
++    const uint32_t n_eq = (uint32_t)__popc(eq), eq_inc = warp_inc_scan(n_eq, lane);
++    if (lane == 31) s_w[warp] = eq_inc;
++    __syncthreads();
++    uint32_t e = ties0 + eq_inc - n_eq;
++    for (int w = 0; w < warp; ++w) e += s_w[w];
++    for (uint32_t q = eq; q && e < need; q &= q - 1u, ++e) sel |= q & (0u - q);
++    const uint32_t n_sel = (uint32_t)__popc(sel), sel_inc = warp_inc_scan(n_sel, lane);
++    if (lane == 31) s_o[warp] = sel_inc;
++    __syncthreads();
++    uint32_t o = out0 + sel_inc - n_sel;
++    for (int w = 0; w < warp; ++w) o += s_o[w];
++    for (; sel && o < (uint32_t)topk; sel &= sel - 1u, ++o) dst[o] = j0 + (__ffs((int)sel) - 1);
++}
++
++static bool launch_topk_par(const float* scores, int stride, int32_t* topk_out, int pos_start, int T, int topk, uint32_t* scratch,
++                            size_t scratch_words, cudaStream_t st) {
++#if defined(STRATA_USE_HIP)
++    (void)scores; (void)stride; (void)topk_out; (void)pos_start; (void)T; (void)topk; (void)scratch; (void)scratch_words; (void)st;
++    return false;
++#else
++    const int chunks = (pos_start + T + TKP_CHUNK - 1) / TKP_CHUNK;
++    if (T <= 0 || T > 8 || topk <= 0 || pos_start < 4 * TKP_CHUNK || pos_start < topk || chunks > TKP_MAX_CHUNKS || !scratch || scratch_words < (size_t)T * TKP_ROW_WORDS) return false;
++    const dim3 grid(chunks, T);
++    cudaMemsetAsync(scratch, 0, (size_t)T * TKP_ROW_WORDS * sizeof(uint32_t), st);
++    k_tkp_hist<0><<<grid, 256, 0, st>>>(scores, stride, pos_start, scratch);
++    k_tkp_find<0><<<T, 256, 0, st>>>(scratch, topk);
++    k_tkp_hist<1><<<grid, 256, 0, st>>>(scores, stride, pos_start, scratch);
++    k_tkp_find<1><<<T, 256, 0, st>>>(scratch, topk);
++    k_tkp_hist<2><<<grid, 256, 0, st>>>(scores, stride, pos_start, scratch);
++    k_tkp_find<2><<<T, 256, 0, st>>>(scratch, topk);
++    k_tkp_count<<<grid, 256, 0, st>>>(scores, stride, pos_start, scratch);
++    k_tkp_scan<<<T, 256, 0, st>>>(scratch, chunks);
++    k_tkp_emit<<<grid, 256, 0, st>>>(scores, stride, topk_out, pos_start, topk, scratch);
++    return true;
++#endif
++}
++
++}
++}
+diff --git a/engine/src/nemochonk/ncx/ncx_topk_test.cu b/engine/src/nemochonk/ncx/ncx_topk_test.cu
+new file mode 100644
+index 00000000000..74de7b80228
+--- /dev/null
++++ b/engine/src/nemochonk/ncx/ncx_topk_test.cu
+@@ -0,0 +1,85 @@
++#include "ncx_kernels.hpp"
++#include <algorithm>
++#include <chrono>
++#include <cmath>
++#include <cstdint>
++#include <cstdio>
++#include <cstring>
++#include <numeric>
++#include <random>
++#include <vector>
++
++int main() {
++    constexpr int K = 2048;
++    constexpr size_t SCRATCH = 2052 + 262144;
++    int devices = 0;
++    if (cudaGetDeviceCount(&devices) != cudaSuccess || devices == 0) { std::printf("no CUDA device\n"); return 77; }
++    uint32_t* scratch = nullptr;
++    cudaStream_t st;
++    if (cudaMalloc(&scratch, SCRATCH * 4) != cudaSuccess || cudaStreamCreate(&st) != cudaSuccess) { std::printf("FAIL scratch or stream allocation\n"); return 1; }
++    std::mt19937 rng(1);
++    std::normal_distribution<float> nd(0.f, 1.f);
++    int cases = 0, bad = 0;
++    for (int pos : {16384, 16385, 20479, 20480, 40001, 65536, 131071, 200003, 240000, 262136, 1048568})
++        for (int T : {1, 3, 8})
++            for (int kind = 0; kind < 6; ++kind) {
++                const int stride = pos + T;
++                std::vector<float> h((size_t)stride * T);
++                for (float& x : h) {
++                    const float v = nd(rng);
++                    switch (kind) {
++                        case 0: x = v; break;
++                        case 1: x = std::round(v * 4) / 4; break;
++                        case 2: x = 1.5f; break;
++                        case 3: x = 1.f + v * 1e-4f; break;
++                        case 4: x = rng() % 100 ? -5.f : v; break;
++                        default: x = rng() % 2 ? 0.f : -0.f;
++                    }
++                }
++                float* s = nullptr;
++                int32_t *a = nullptr, *b = nullptr;
++                const size_t out = (size_t)T * K * 4;
++                if (cudaMalloc(&s, h.size() * 4) != cudaSuccess || cudaMalloc(&a, out) != cudaSuccess || cudaMalloc(&b, out) != cudaSuccess) {
++                    std::printf("FAIL pos %d T %d kind %d: device allocation\n", pos, T, kind);
++                    return 1;
++                }
++                cudaMemcpy(s, h.data(), h.size() * 4, cudaMemcpyHostToDevice);
++                cudaMemset(a, 0xee, out); cudaMemset(b, 0xdd, out);
++                ncx::launch_topk_det_fast(s, stride, a, pos, T, K, st);
++                const bool ran = ncx::launch_topk_par(s, stride, b, pos, T, K, scratch, SCRATCH, st);
++                cudaStreamSynchronize(st);
++                std::vector<int32_t> x((size_t)T * K), y((size_t)T * K);
++                cudaMemcpy(x.data(), a, out, cudaMemcpyDeviceToHost); cudaMemcpy(y.data(), b, out, cudaMemcpyDeviceToHost);
++                bool cpu = true;
++                for (int t = 0; t < T; ++t) {
++                    const float* q = h.data() + (size_t)t * stride;
++                    auto key = [&](int i) { uint32_t u; std::memcpy(&u, q + i, 4); return (u >> 31) ? ~u : (u ^ 0x80000000u); };
++                    std::vector<int32_t> id((size_t)pos + t + 1);
++                    std::iota(id.begin(), id.end(), 0);
++                    std::nth_element(id.begin(), id.begin() + K - 1, id.end(), [&](int i, int j) { const uint32_t p = key(i), r = key(j); return p != r ? p > r : i < j; });
++                    std::sort(id.begin(), id.begin() + K);
++                    cpu &= std::equal(id.begin(), id.begin() + K, y.begin() + (size_t)t * K);
++                }
++                ++cases;
++                if (!ran || x != y || !cpu) { ++bad; std::printf("FAIL pos %d T %d kind %d: ran %d, as det_fast %d, as CPU %d\n", pos, T, kind, ran, x == y, cpu); }
++                if (kind == 0 && (pos == 16384 || pos == 65536 || pos == 240000))
++                    for (int par = 0; par < 2; ++par) {
++                        const auto t0 = std::chrono::steady_clock::now();
++                        for (int i = 0; i < 300; ++i)
++                            if (par) ncx::launch_topk_par(s, stride, b, pos, T, K, scratch, SCRATCH, st);
++                            else ncx::launch_topk_det_fast(s, stride, a, pos, T, K, st);
++                        cudaStreamSynchronize(st);
++                        std::printf("pos %6d T %d %s %7.1f us\n", pos, T, par ? "par     " : "det_fast", std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count() / 300 * 1e6);
++                    }
++                cudaFree(s); cudaFree(a); cudaFree(b);
++            }
++    struct { int pos, T, topk; size_t words; } refused[] = {{16383, 1, K, SCRATCH}, {16384, 9, K, SCRATCH}, {16384, 0, K, SCRATCH}, {16384, -1, K, SCRATCH},
++                                                            {16384, 1, 0, SCRATCH}, {16384, 1, -1, SCRATCH}, {16384, 8, K, 2052 + 16392}, {1048576, 1, K, SCRATCH}};
++    for (const auto& r : refused) {
++        ++cases;
++        if (ncx::launch_topk_par(nullptr, r.pos + r.T, nullptr, r.pos, r.T, r.topk, scratch, r.words, st)) { ++bad; std::printf("FAIL pos %d T %d topk %d words %zu: not refused\n", r.pos, r.T, r.topk, r.words); }
++    }
++    const cudaError_t e = cudaGetLastError();
++    std::printf("%d cases, %d failed, CUDA: %s\n", cases, bad, cudaGetErrorString(e));
++    return bad || e != cudaSuccess;
++}

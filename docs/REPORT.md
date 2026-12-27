@@ -1,0 +1,1145 @@
+# Open PRs on `Niko1221/Strata` — SM70 / V100 / NVLink, **model-agnostic only**
+
+Filtered pass over the earlier full scan. Repo `main` = `b931c3063` (v0.2.41), scanned **2026-12-24**,
+349 open PRs, 57 pulled in full (body + changed files).
+
+## Filter rule (auditable)
+
+A PR was kept only if **both** hold:
+
+1. **Code location is shared code, not a model engine.** Shared: `engine/src/core/**`,
+   `engine/include/strata/core/**`, `engine/src/program/**`, `engine/src/prefill/**`,
+   `engine/src/kernels/**`, `engine/src/quant/**`, `engine/src/spec/**`, `engine/include/strata/kernels/**`,
+   `engine/cmake/**`, `engine/CMakeLists.txt`, `docs/**`, `terminal/**`, `tools/**`.
+   Model engines (dropped): `engine/src/nemochonk/**` — header of `ncx/ncx_main.cu` says
+   *"ncx_main.cu - NemoChonk-Nano-95B-A7B runtime for .strata v3.1 packs"*, i.e. one specific model;
+   `engine/src/glimmer/**`, `engine/src/dsv41/**`, `engine/src/hy4flash*/**`, `engine/src/inkling2/**`,
+   `engine/src/qwen35/**`, `engine/src/ling32/**`, `engine/src/q4lite/**`.
+2. **Mechanism is not tied to one model's weights/format.** `MXFP4 expert packs`, `.strata` pack layout,
+   `DFlash-2` sidecar format, `q4_lite` arch recipes etc. count as model/format-bound even when the diff
+   sits in a shared file → those go to *Borderline*.
+
+**The uncomfortable headline:** almost every real Volta speedup in the current open set is inside a model
+engine. The generic core has mostly **multi-GPU/session/link-plumbing** wins, not SM70 kernel wins. The
+single biggest model-agnostic pre-Ampere kernel win in the open set is #11085 (sm_75, not sm_70).
+
+**Exception granted per request:** §5 adds back the best **tensor-core-path** PR for each of the two model
+families this rig cares about — Mistral 5 Nano 95B (the `nemochonk/ncx` engine) and Qwen3.8-Flash-Next /
+Qwen4-35B-A3B (`q4_lite` + generic prefill). They remain model-specific; they are listed separately, not
+merged into §1.
+
+---
+
+## 1. Kept — model-agnostic, SM70 / multi-GPU / link relevant
+
+### #11085 — CUDA: opt-in bit-exact faster hyper-connection read for decode (`STRATA_HC_FAST`)
+`router0mail` · 2026-12-23 · open (unstable) · +576/−16 · 6 files
+`engine/src/kernels/cuda/fused_gr.cu` (+294/−12), `engine/src/kernels/hc_fast_parity.cpp` (228 new),
+`engine/include/strata/kernels/fused_gr.hpp`, `engine/cmake/strata_gpu_engine.cmake`,
+`engine/src/kernels/fused_gr_bench.cpp`, `docs/SETTINGS.md`
+
+- Shared kernel layer (no engine directory touched). The hyper-connection read was the largest GPU stage of
+  a short decode window (3.9 of 18.5 ms) when profiled for #8916.
+- `STRATA_HC_FAST=1` runs down+up projections on more, smaller blocks, keeping each read's operations in
+  order → **outputs bit-identical**; `fused_gr_check` re-verifies bit-for-bit on the actual card at 1–8
+  tokens at start-up and falls back to the default read if anything differs.
+- Pre-Ampere measurements: **Quadro RTX 6000 (sm_75, 72 SMs): 23–32 % shorter**, **Tesla T4 (sm_75, 40 SMs):
+  8–28 % shorter**, 3072 parity cases, 0 differing, on Linux (`@mstrent`).
+- Known non-win: on a four-card layer split with 63 % of experts in VRAM, **no decode change** because
+  expert traffic dominates — i.e. this is a compute-bound fix, not a link fix.
+- Caveat on "model-agnostic": hyper-connections are an architecture feature of the Flash-Next family, so it
+  helps wherever HC exists; the code itself is shared kernels. **No sm_70 measurement in the PR.**
+
+### #8124 — Overlapped Speculative Pipeline (OSP): `--pipeline-windows 2` (2-parity hand-off, async Stage-1, non-P2P Stage-0 MTP)
+> **PARKED by §6.1** — conflicts in `verify.hpp`/`verify.cpp` with both #11204 and #10861, oldest, `dirty`, AMD-only evidence.
+`tuandat3019` · 2026-12-05 · open (**dirty**) · +3269/−1040 · 15 files
+`engine/include/strata/core/pipeline_overlap.hpp` (112 new), `engine/include/strata/core/{mtp,verify,native_head}.hpp`,
+`engine/src/core/{mtp,native_head}.cpp`, `engine/CMakeLists.txt`, `docs/SETTINGS.md`
+
+- Pure core code: removes host barriers between stages on multi-GPU `--pipeline-windows 2` over **non-P2P**
+  links, adds mapped flag/error words (2-parity) across `2..32` distinct non-cyclic GPUs, 1-stage-ahead
+  sliding launch, coherent hand-off.
+- Switches, all **default OFF**: `STRATA_SPLIT_OVERLAP`, `STRATA_OSP_COHERENT_FLAGS`,
+  `STRATA_COHERENT_SPIN_BACKOFF` (`__builtin_amdgcn_s_sleep(8)` vs 4, system-scope relaxed atomics),
+  `STRATA_OSP_PREFIX_BRANCH`, `STRATA_MTP_STAGE0`, `STRATA_PIPELINE_ASYNC_L1`.
+- Evidence is AMD (`RX 6800 gfx1030 + MI50 gfx906`, HIP 5.7 COv5, `3/3 MATCH` greedy/speculative,
+  `2/2 MATCH` default path). Old (Dec 5) and conflicting — needs a rebase before it is usable.
+
+### #11316 — session: support multi-GPU layer-split save/restore (format v3)
+`LuckyKo` · 2026-12-24 · open (unstable) · +559/−75 · 9 files
+`engine/src/core/conversation_file.cpp` (+124/−25), `engine/src/program/generate.cpp` (+153/−26),
+`engine/include/strata/core/{conversation_file,conversation_cache,conversation_snapshot}.hpp`,
+`engine/src/core/{conversation_state,conversation_file_test,conversation_snapshot_test}.cpp`, `docs/DETAILS.md`
+
+- Session format **v3** carries per-stage data so a layer split can be saved/restored; v2 is reserved for
+  #2247's BF16 state codec and rejected at the version gate; stage count bounded by `limits.max_stages`.
+- Rebased onto `b931c3063` (1,435 commits past old base), 3 semantic conflict resolutions.
+- Engine-agnostic: nothing in it references a model family.
+
+### #10842 — prefill: sum per-stage resident slots across layer splits for default CPU prefill share
+`sora2005-dev` · 2026-12-22 · open (unstable) · +37/−2 · 3 files
+`engine/include/strata/prefill/share_rules.hpp` (+8), `engine/src/program/generate.cpp` (+11/−2),
+`engine/tests/prefill/share_rules_test.cpp` (+18)
+
+- On a layer split where all experts are resident across stages, `serve` still armed the default CPU prefill
+  share because only CUDA0's `xcache` slots were counted. `clamped_stage_slots` is now summed over stage 0
+  (`layers [0, stages.front()->lb)`) plus every `st->cache` (`layers [st->lb, st->le)`) →
+  `default_share_has_work(10240, 10240) == false`, restoring the `#1595` invariant.
+- No kernel/quant/sampling change; `serve` multi-GPU path only (single-GPU CLI already guarded by `!multi_gpu`).
+
+### #10969 — Wire the fused Q/K prep into the sm_75 GDN tensor-core scan (`STRATA_GDN_TC75`)
+`wronglebowsk` · 2026-12-22 · **draft** (unstable) · +13/−2 · 1 file `engine/src/prefill/kernels.cu`
+
+- Shared-core prefill kernels. The `sm_75` branch of `gdn_rec_tc()` (added in 0.2.37) ran only the
+  **non-fused** `gdn_tc_prep_kernel()` + sm_75 scan and returned `cudaSuccess` → non-finite outputs. Fix
+  mirrors the `sm_80` path to use fused Q/K prep, and rejects `hist != nullptr` with
+  `cudaErrorNotSupported` so the histogram-conv prep falls back instead of reading unconverted rows.
+- Effect on a mixed 4-GPU layer split (2× 2080 Ti sm_75 + 5060 Ti sm_120 + 3080 Ti sm_86): 0 non-finite
+  lines, `standard-v1` 12/12 sanity, greedy parity exact.
+- Still open in-code: the `hist` (QKV history conv) prep path is unimplemented for sm_75.
+
+### #11204 — Reuse idle K/V tails for GPU experts and preserve weights across session resets (HIP)
+`i-Vladimir-i` · 2026-12-23 · **draft** (unstable) · +529/−47 · 9 files
+`engine/include/strata/core/kv_tail.hpp` (146 new), `engine/include/strata/core/kv_grow_rules.hpp`,
+`engine/src/core/layer.cpp` (+36/−3), `engine/src/core/expert_source.cpp`, `engine/CMakeLists.txt`
+
+- Core-level memory reuse: `STRATA_KV_TAIL_EXPERTS=1` places GPU experts into unused K/V tail regions,
+  `STRATA_KV_TAIL_PRESERVE=1` keeps validated weight copies across session resets. Both default off.
+- Engine-agnostic (both `q4_lite` and default `flash_next` geometry compiled/linked), but **HIP-measured on
+  one card** (gfx1201) — no NVIDIA or multi-GPU numbers.
+
+### #10741 — hip: pipeline 2×8 MiB pinned bounce ring and batched async staging for conversation snapshots
+`discochuck` · 2026-12-22 · open (unstable) · +398/−53 · 4 files
+`engine/src/core/conversation_copy.hpp` (+279/−35), `engine/src/core/conversation_snapshot.cpp`,
+`engine/src/core/conversation_state.cpp`, `engine/src/core/conversation_snapshot_test.cpp`
+
+- Generic core transfer path: replaces a single synchronous 2 MiB pinned bounce buffer (used because ROCm's
+  `hipMemcpyAsync` on unaligned spans is pathological) with a **per-thread 2×8 MiB double-buffered pinned
+  ring** + two events.
+- 64 MiB unaligned H2D 8.02 ms → **4.85 ms (1.65×)**; D2H 8.48 → **4.52 ms (1.88×)**; 15-layer non-shared KV
+  D2H 19.98 → **7.84 ms (2.55×)**; fragmented 4096×16 KiB D2H 736.09 ms → **15.97 ms (46.1×)**.
+- **HIP only** — the CUDA path is untouched, so on a V100 box it changes nothing, but the same
+  bounce-ring/batching idea is the generic pattern for host↔device staging.
+
+### #11268 — Windows HIP: submit the verify graph as soon as the launch helper has launched it (#9144)
+`Szilagyi-Sandor-Matyas` · 2026-12-23 · **draft** (unstable) · +12/−2 · 1 file
+`engine/include/strata/core/host_graph_launch.hpp`
+
+- 12-line core fix: on Windows, HIP can hold the end of a launched graph back until the stream is queried or
+  synced, so the helper now queries right after launch (both helper paths: one thread per window and
+  `STRATA_LAUNCH_PERSIST=1`). Reported 14.3 → 12.1 with `--vram-reserve-mib 2048`. Windows/HIP-specific.
+
+### #10860 + #10861 — opt-in CUDA+HIP hybrid build (`-DSTRATA_HYBRID=ON`) and in-place pinned expert-row reads
+> **§6.1: take #10861 only** — the two PRs share 26 identical files (diverged copies of one branch); #10861 is the larger superset.
+`sakuumomo` · 2026-12-22 · open (unstable) · +2845/−61 / +3012/−63 · build graph + core
+`engine/cmake/hybrid.cmake` (562 new), `engine/cmake/{hip-host-tramp,prefix-hip}.py`, `engine/CMakeLists.txt`,
+`engine/include/strata/core/device.hpp`, `engine/src/program/hip_probe.cpp`, `docs/{AMD_HIP,MULTI_GPU}.md`
+
+- Model-agnostic build/infra work: one engine process drives CUDA host + HIP devices; `-DSTRATA_HYBRID=ON`
+  keeps the CUDA host path and recompiles shared kernels for HIP, with `strata --hip-probe` validating that
+  device 0 ran the CUDA host and finding the first HIP ordinal. `#10861` then lets the HIP helper read
+  pinned expert rows in place (core expert cache / peer paths) instead of staging.
+- Every hunk is inside `#if defined(STRATA_HYBRID)`; gfx906 refused; Linux x86-64 only; default build
+  behaviour untouched. Relevance to a V100 box is indirect (mixed-vendor multi-device rigs).
+
+### #9916 — Keep Pascal and Volta opt-in state local to setup tests
+`MarrasFederico` · 2026-12-16 · open (unstable) · +10/−3 · 2 files
+`terminal/tools/test_setup_build_archs.py`, `terminal/tools/test_setup_component_start.py`
+
+- Infra/test correctness: the component-start fixture returned `[]` from the stubbed Pascal/Volta opt-in
+  check while the real check returns `None` for "no card opted in", leaking GPU state between tests
+  (`STRATA_EXPERIMENTAL_SM60`). No perf content; kept because it is the only Volta-related change outside a
+  model engine.
+
+---
+
+## 2. Borderline — shared code, but mechanism/format-gated (decide per your stack)
+
+| PR | Why it is borderline |
+| --- | --- |
+| [#11085](https://github.com/Niko1221/Strata/pull/11085) | Shared kernels, but hyper-connections are a Flash-Next arch feature (listed in §1; flagged here too) |
+| [#9921](https://github.com/Niko1221/Strata/pull/9921) `ibbobud` · +587/−41 — **#9914 eliminated as its ancestor (§6.1)** | Code is the **shared** kernel layer (`engine/src/kernels/cuda/i8_expert.cuh`, `iq_kernels.cu`, `engine/src/kernels/cuda/i8h_volta.cuh`, `engine/cmake/strata_gpu_engine.cmake`, `engine/include/strata/kernels/{i8_expert_rule,i8_q2k,i8_q3k}.hpp`), enabling `Q3_K` / `Q2_K` gate/up/down in `native_expert_i8` via `STRATA_EXPERT_I8_KQUANTS=1\|2`. But it is gated to the `q4_lite` GGUF prompt-expert path and only measured on dual TITAN Xp `sm_61`; **Volta (`sm_70`) selection explicitly not hardware-tested**. Upside if you run Qwen-expert GGUFs: 0/40 → 19/40 → 40/40 trunk layers on DP4A INT8, +88.3 % monotonic prefill, 27/27 byte-identical greedy replies at default. |
+| [#11236](https://github.com/Niko1221/Strata/pull/11236) `RubenTorney` · draft-equivalent (unstable) · +6016/−331 | Dominated by `engine/src/dsv41/**` (DeepSeek-V4.1) → dropped as a unit. But it carries genuinely generic pieces: `engine/src/quant/x86/dot_avx2.cpp` (+1201, 0-ULP bit-exact AVX2 dequant/dot: `IQ2_XXS` 1.8–3.4×, `IQ2_XS` 1.58× at 67.0 GB/s = 84 % of the DDR4 ceiling) and the D2H hand-off change replacing 4.29 GB/s SM zero-copy with 23.88 GB/s `cudaMemcpyAsync` + in-stream flag (5.56×). Those two ideas are model-agnostic; the PR is not. Scope issue #11235. |
+| [#10492](https://github.com/Niko1221/Strata/pull/10492) `lyesrock` · dirty · +867/−589 | NemoChonk/ncx engine, so dropped — except one detail worth stealing: its first fix is that `ncx_oldtc_experts.cuh` guards the sm_70+ FP16 wmma experts with `#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 700`, which breaks Pascal-only linking. Any sm_70 kernel PR touching that file (#11306) interacts with that guard. |
+
+---
+
+## 3. Dropped as model-specific (kept here only so the cut is auditable)
+
+These are cut by the §Filter rule; the two best-of-family tensor-core picks are reinstated in §5.
+
+**NemoChonk-Nano-95B `.strata` runtime (`engine/src/nemochonk/**`)** — this is where nearly all the actual
+Volta prefill speed lives, so dropping it drops most of the V100 value:
+
+- Kernel work: **#11306** (sm_70 WMMA grouped experts, 63.7 → 25.1 ms per 4K-token call),
+  **#11307** (sm_70 GDP scan, 28–31 → 8.96 ms), **#11308** (sm_70 WMMA attention 48.7 → 17.8 ms, indexer
+  4.2–7.7×), **#10847** (`STRATA_NC_FP16_TC=1` MXFP4 WMMA, 2.80× kernel; +31–57 % pp on 2× V100-32GB),
+  **#10670** (sm_75 GDP WY / MQA, 4.6× / 3.6×), **#10661** (sm_75 INT8 TC emulated as 4× m8n8k16,
+  330/578/580/568 → 359/635/952/1020 tok/s), **#10671** (`f16tc` → `sm == 70`, −109 MiB, +34 hot slots),
+  **#11136** (parallel exact DSA top-k, +26 % decode at 240K, default on),
+  **#11187** (`ev_promo` wait fix), **#10840** (Blackwell grouped kernel device guard),
+  **#10550** / **#10547** (Pascal arch-table defaults in `ncx_arch.hpp`), **#10871** (`NCX_EXCHANGE=1`).
+- Link / multi-GPU: **#10635** (`--prefill-pipeline 1`, 2.82–3.13× on 4× V100 SXM2, needs P2P layer split),
+  **#11172** (`NCX_PEER_SUM=1`, 10× less peer traffic, 2.1× prefill on PCIe 3.0 x4),
+  **#10548** (`NCX_PEER_PP=1` super-batching with `--peer-pool`), **#10694** (`--layer-split K`),
+  **#10579** (serve uses `prefill_super()` instead of clamping to 4096).
+- Pascal/GGUF bring-up: **#10492**, plus Turing/GGUF packaging.
+
+**`strata-glimmer` (Glimmer family, `engine/src/glimmer/**`)**: **#11004** (V100 16 GB FP16 TC decode
+12.6 → 86.2 tok/s; draft, oversized, overlaps merged #10799), **#10883** (Turing TC FlashAttention/tc16/BF16
+cond_loop; sm_70 explicitly gated out; pp24576 +144.7 %), **#11258** (segmented FP16 KV prefill staging),
+**#11000** (CUDA 12 package arch list add `sm_61`), **#11018** (unit test follows `allow_sm61_dp4a`).
+
+**`dsv41` (DeepSeek-V4.1-Flash, `engine/src/dsv41/**`)**: **#11134** (`--gpu-mode peer`, −32.6 % prefill;
+aggregation still via pinned host RAM), **#11330** (`.cs` load hints for the V100 6 MB L2, no ABBA),
+**#11250** (`--decode-graphs`).
+
+**Benchmarks / docs / GUI / noise**: **#11223**, **#11281** (2080 Ti benchmarks), **#9884**, **#10993**
+(docs), **#11137** (GUI), **#10836** (`/v1/score`), **#10584** (HIP strided experts).
+
+---
+
+## 4. What the filtered set actually gives a V100 rig
+
+- **Multi-GPU correctness/usability** (engine-agnostic, all NVIDIA-relevant): #11316 (save/restore across a
+  layer split), #10842 (stop arming the CPU prefill share when experts are fully resident),
+  #8124 (overlap speculative pipeline stages; also covers non-P2P links).
+- **Generic prefill/decode kernel wins on Turing, not Volta**: #11085 (23–32 % on Quadro RTX 6000,
+  8–28 % on T4), #10969 (fixes sm_75 GDN TC scan producing non-finite output).
+- **Nothing model-agnostic adds an sm_70 tensor-core path.** The sm_70 TC work is all inside per-model
+  engines; the two best-of-family picks are in §5 (Mistral: #11306 stack. **Qwen Flash-Next: none exists on
+  Volta** — `engine/src/prefill/gdn_tc.cuh:1,32-40` traps cards below sm_75, and no open PR changes that).
+- **No open PR, model-agnostic or not, implements direct P2P/NVLink reduction** for expert output
+  aggregation, nor NVLink-aware topology probing/placement. #11134 still bounces peer results through pinned
+  host memory; #11172's P2P copy branch is untested on hardware with real peer access.
+
+---
+
+## 5. Restored by request — best tensor-core-path PR per model family
+
+Ranked on: **(1)** which hot cost it removes, **(2)** architecture coverage vs this rig, **(3)** default-on
+vs opt-in, **(4)** parity / bit-exactness evidence, **(5)** diff size and merge state.
+
+### Mistral 5 Nano 95B — NemoChonk `engine/src/nemochonk/ncx/**`
+
+**Pick: [#11306](https://github.com/Niko1221/Strata/pull/11306) — `ncx: sm_70 FP16 WMMA grouped expert kernels for NemoChonk packs (bit-identical)`**
+`aleesposito85` · 2026-12-24 · open (unstable) · +297/−0 · `engine/src/nemochonk/ncx/ncx_oldtc_experts.cuh`
+
+Why it wins on a V100: it removes the **largest single prefill cost** on Volta (the MXFP4 grouped-expert
+call: one 4,096-token prefill call **63.7 ms → 25.1 ms** = 2.54×), it is **bit-identical**, it is
+**default-on** (`NCX_OLDTC2`, set `0` to disable), it is 297 added lines in **one** file with no default
+change outside `dev_sm == 70`, and decode is unchanged within ±5 %.
+Kernels `k_expert_w1_h2` / `k_expert_w2_h2`: FP16 WMMA, tile `128 rows × 64 pairs`, K-tile 64,
+`__launch_bounds__(256, 3)`, persistent grid `6 * 3 * SMs`; `w1` fuses `relu2` + `warp_fwht128` in its
+epilogue. Dispatch also requires `d_pairs == nullptr`, `sc.h != nullptr`, `np % K10 == 0`.
+
+| Candidate | Arch | Cost it attacks | Measured | Switch | Size / state | Verdict |
+| --- | --- | --- | --- | --- | --- | --- |
+| **#11306** | **sm_70** | grouped MXFP4 experts (largest) | **63.7 → 25.1 ms** | `NCX_OLDTC2` **on** | +297, unstable | **pick** |
+| [#11308](https://github.com/Niko1221/Strata/pull/11308) | sm_70 | sparse attention + DSA indexer + top-k | attention **48.7 → 17.8 ms**, indexer 4.2–7.7×, top-k 1.4–1.5× (45K–131K) | `NCX_MQA_V70`, `NCX_IDX_V70` **on** | +289/−29, unstable | **companion — take it too** |
+| [#11307](https://github.com/Niko1221/Strata/pull/11307) | sm_70 | GDP linear-attention prompt scan | **28–31 → 8.96 ms** | `NCX_GDP_V70` **on** | +227, unstable | **companion — take it too** |
+| [#10847](https://github.com/Niko1221/Strata/pull/10847) | sm_70/75 | same expert class, **GGUF** MXFP4 path (`nc_kernels.cu`) | 2.80× kernel (`9.138 → 3.266 ms`); **+31–57 % pp** on 2× V100-32GB, decode unchanged | `STRATA_NC_FP16_TC=1` **opt-in** | +344/−29, unstable | pick **if you run GGUF**, not `.strata` packs |
+| [#11038](https://github.com/Niko1221/Strata/pull/11038) `brandostrong` · +187/−1 · **dirty** | **sm_80+ only** | whole-row MQA prefill for `Q8_0` KV (`k_mqa_prefill_tc_w4_q8`, `128` thr = 16 rows × 8 blocks, 272 B/row) | 377K cold prefill **71.58 s (5,272 tok/s) → 61.22 s (≈6,178 tok/s, ~+17 %)**, RTX 4090 `sm_89` | `NCX_MQA_WR_Q8=1` **on** | dirty | best for Ampere+ boxes, useless on V100 (needs `sm >= 80`, `n_heads == 16`, `T > 8`) |
+| [#11037](https://github.com/Niko1221/Strata/pull/11037) `brandostrong` · +354/−24 · dirty | sm_80+ only | INT8 DSA indexer cache (`k_dsa_indexer_scores_i8_fast`, `mma.m16n8k32.s8`) | parity `top2048_recall 0.9968–1.0`; RAM/VRAM saving on 512K ctx | `NCX_IDX_I8=1` opt-in | dirty | sm_80+ only; matches NemoChonk `params.json` `dsa.fp8_indexer: true` |
+| [#10670](https://github.com/Niko1221/Strata/pull/10670) / [#10661](https://github.com/Niko1221/Strata/pull/10661) | sm_75 | GDP WY C=16 + MQA; INT8 TC emulated as `4× m8n8k16` | 4.6× / 3.6× per-tok ms; 330/578/580/568 → 359/635/952/1020 tok/s | default / opt-in | dirty / unstable | Turing only |
+
+**Take all three sm_70 PRs together.** Adding the per-kernel numbers each one reports for the same
+4,096-token call: `63.7 + ~30 + 48.7 = 142.4 ms` → `25.1 + 8.96 + 17.8 = 51.9 ms` ≈ **2.75×** on the summed
+prefill-kernel time. (That roll-up is my arithmetic on the authors' own per-kernel timings, not an
+end-to-end measurement any of them made.) They are three disjoint files, so they stack; #11308 and #10670
+both touch `ncx_dsa_prefill.cuh` under different arch guards, which is the only conflict to expect.
+Shared caveat for all three: measured on **sm_70-only CUDA 12.8 builds**, driver 580.95.05, V100-SXM2-32GB,
+Xeon E5-2699 v3; multi-arch builds and non-CUDA backends were not run, and CI is currently `unstable`.
+
+### Qwen3.8-Flash-Next / Qwen4-35B-A3B — `engine/src/prefill/**` + `q4_lite`
+
+**Pick: [#11246](https://github.com/Niko1221/Strata/pull/11246) — `q4_lite: wire Q4_K and Q5_K gate/up with Q4_K down on fused prompt kernels`**
+`jmbeier-git` · 2026-12-23 · open (unstable) · **+11/−7** · `engine/src/prefill/moe_fused_iq.cu` (+7/−6),
+`engine/tests/cuda/prefill_fused_iq_test.cpp`, `engine/tests/cuda/prefill_expert_paths_bench.cpp`
+
+Why it wins: the fused **`mma.sync`** tensor-core prompt kernels already supported the quant mix, only the
+*dispatch* didn't — `native_supported`, `kqd_pair` and `experts_native` wired only `T_IQ4_XS` gate/up with
+`T_Q4_K` down, so `Q4_K / Q4_K` (e.g. Qwen4 `Q4_K_S`) and `Q5_K / Q4_K` fell off the TC path. After the
+change both take the fused path under `STRATA_PF_FUSED_KQD`; **no new env vars, flags or defaults**.
+Measured on RTX 3060 Ti (`sm_86`, 38 SMs):
+
+| Pair | T=2048 | T=4096 | T=8192 | T=16384 |
+| --- | --- | --- | --- | --- |
+| `Q4_K / Q4_K` | 1.88× (13.715 → 7.309 ms) | 2.07× (24.756 → 11.946) | 2.18× (46.195 → 21.229) | 2.23× (88.923 → 39.858) |
+| `Q5_K / Q4_K` | 1.89× (14.973 → 7.904 ms) | 2.15× (26.810 → 12.477) | 2.16× (49.747 → 23.043) | 2.26× (96.069 → 42.492) |
+
+Evidence quality: fused vs int8-rounded model rel RMS `1.160e-07`–`9.091e-06` (`Q4_K`) / `1.246e-07`–`2.493e-05`
+(`Q5_K`) across edge T (256, 33, 1, 130, 517, 640); tile hashes identical across default / tile-64 / tile-128
+(`4f075ef644c2bef7` at T=2048, `94070e855cc43d39` at T=4096). Not run: Golden-36 KLD/top-1, greedy/speculative lossless parity.
+
+| Candidate | Arch | What | Measured | Risk | Verdict |
+| --- | --- | --- | --- | --- | --- |
+| **#11246** | sm_80+ (Turing via `STRATA_PF_FUSED_SM75=1`) | Q4_K/Q5_K gate-up + Q4_K down onto fused `mma.sync` prompt kernels | **1.88–2.26×**, T=2048–16384 | +11/−7, no new flags | **pick** |
+| [#11014](https://github.com/Niko1221/Strata/pull/11014) `zacharyblasczyk` · +34,943/−1,943 · unstable | NVFP4 → Blackwell (`sm_120`) | Qwen4-35B-A3B (`q4_lite`, 40 layers = 30 GDN + 10 QSA, `N=2048`, `HC=4`, 256 experts top-8, 10,240 NVFP4 experts 100 % VRAM) onto `EngineBuilder`/`BackendProvider` | 16K **35,797 tok/s** 0-ULP; 32K **35,511 (+53.0 %)**; 128K 30,984; 500K 20,252; 1M 20,396; decode `hard_prose` 404.3→446.4 (+10.4 %), `code` 480.1→525 (+9.4 %), `det_24rack --spec 32` 920.9→1,664 | 35 K lines, all new perf flags default `0` | biggest numbers in the repo, but Blackwell-only and enormous — alternative, not pick |
+| [#10969](https://github.com/Niko1221/Strata/pull/10969) | sm_75 | wires fused Q/K prep into the `sm_75` GDN TC scan (was producing non-finite output) | 0 non-finite lines, `standard-v1` 12/12 | +13/−2 | already in §1; it is the **only** Flash-Next GDN TC path usable below sm_80 |
+| [#10779](https://github.com/Niko1221/Strata/pull/10779) `Alon-W` · +30/−21 · unstable | CUDA + HIP, no flags | **not tensor-core**: 16 `__shfl_sync` → 8 `__shfl_xor_sync`, stream `q4` 4 floats at a time in `gdn_rec_quad2c_kernel` | GDN recurrence 16K `516/515/514 → 496/497 ms` (**−18.5 ms**); 16K prefill 1,324.6–1,329.3 → **1,332.2–1,341.2 tok/s** | tiny | best cheap GDN win available on **any** arch incl. Volta — take it even though it is not TC |
+| [#9914](https://github.com/Niko1221/Strata/pull/9914) / [#9921](https://github.com/Niko1221/Strata/pull/9921) | sm_61 measured (Volta claimed untested) | DP4A `native_expert_i8` for `Q3_K` / `Q2_K` prompt experts | 0/40 → 19/40 → 40/40 trunk layers INT8, **+88.3 %** monotonic prefill | `STRATA_EXPERT_I8_KQUANTS=1\|2` opt-in | the practical Flash-Next prefill win on Pascal/Volta (§2) |
+
+**Hard caveat for your own hardware — there is no sm_70 tensor-core path for Flash-Next, and no open PR adds
+one.** Verified in `main` at `b931c3063`:
+
+- `engine/src/prefill/gdn_tc.cuh:1` — *"the chunked DeltaNet recurrence's scan on the tensor cores
+  (`STRATA_GDN_TC=1`), **sm_80+**"*; `:32-40` defines `STRATA_GDN_TC_SM80` for `__CUDA_ARCH__ >= 800` and
+  `STRATA_GDN_TC_SM75` for `== 750`, and for anything older: *"device code for older cards: the wrappers
+  **trap** (`gdn_rec_tc` never launches there)"*.
+- `engine/src/prefill/kernels.cu:2735-2750` — the sm_75 scan is a *"NEW path and ships OFF"*, behind opt-in
+  `STRATA_GDN_TC75`.
+- `engine/src/prefill/moe_fused.cu:683-684` and `moe_fused_iq.cu:3248-3249` — fused MoE prompt kernels on
+  Turing are opt-in `STRATA_PF_FUSED_SM75=1` (plain copies instead of `cp.async`, `m8n8k16` MMAs, 64 KB smem);
+  `moe_fused_iq.cu:236` sizes the 99 KB opt-in smem plan for `sm_86 / sm_89 / sm_120 / sm_121`; `:458` notes
+  the F16 fused path is `sm_80+` only.
+- Searches for `STRATA_PF_FUSED_SM75`, `gdn_tc`, `sm_70`-in-prefill across open PRs return **no** PR
+  extending this stack to Volta.
+
+So on V100s, Flash-Next runs the DP4A/FP32 paths and #11246 buys nothing; the Volta-relevant Flash-Next
+gains are #10779 (any arch), #11085 (`STRATA_HC_FAST`, sm_75-measured) and #9914/#9921. If you also have
+Ampere+ cards in the mix, #11246 is the best low-risk Flash-Next tensor-core enablement in the open set.
+
+---
+
+## 6. Overlap check across the model-agnostic set (hunk-level, then deduped)
+
+Method: for every kept/borderline PR I took the changed-file sets, intersected them pairwise, then pulled the
+actual `patch` for each shared file and compared the `@@` hunk line ranges and context lines. "Overlap" is
+therefore evidence-based, not guessed from file names.
+
+### 6.1 Overlaps that force a choice → eliminated
+
+| Eliminated | Kept instead | Evidence | Rationale |
+| --- | --- | --- | --- |
+| **#9914** (Q3_K prompt experts) | **#9921** (Q2_K + Q3_K) | `compare 9914…9921 → "ahead"` = #9921's branch **contains** #9914's commits. Hunk-for-hunk it is a superset: `i8_expert.cuh` hunks `@@ -50,27 +50,36`, `@@ -178,6 +187,**15**` vs `+187,**23**`, `@@ -255,10`, `@@ -338,6`, `@@ -505,7`, `@@ -1236,9`, `@@ -1290,7` all identical in position, plus 5 extra hunks inside `i8_kernel` (`-658,7`, `-673,7`, `-728,11`, `-754,6`, `-777,7`) and `i8_expert_rule.hpp @@ -21,6` +13 → +23. | Same work, two stages; #9921 also ships `engine/include/strata/kernels/i8_q2k.hpp` (41 new lines). **Taking both duplicates the Q3_K code.** If you only want Q3_K behaviour, use #9921 with `STRATA_EXPERT_I8_KQUANTS=1` (its body states `=1` continues enabling `Q3_K` only). |
+| **#10860** (CUDA+HIP hybrid build) | **#10861** (hybrid build **+** in-place pinned expert-row reads) | **26 identical files** between the two (`hybrid.cmake`, `prefix-hip.py`, `hip-host-tramp.py`, `hip_compat/{cuda_runtime,cublas_v2,hybrid_ordinal}.h`, `core/{device,device_main,hybrid_hip,hybrid_runtime,peer_experts,remote_experts,expert_cache,dflash2,verify}.cpp`, `prefill/{moe_fused,prefill}.cpp`, `program/hip_probe.cpp`, `docs/{AMD_HIP,MULTI_GPU}.md` …); sizes +2845/−61 vs +3012/−63; `compare` is **`diverged` both ways** → parallel rebases of the same branch, not independent features. | Same work at two stages; merging both is a guaranteed conflict across 26 files. #10861 is the later, strictly larger one (it adds `helper_holds`, `pin_cache_complement`, `device_alias` complement reads), and it *depends* on the hybrid build anyway ("opt-in on top of opt-in"). |
+| **#8124** (OSP `--pipeline-windows 2`) | **#11204** (+ #10861) for the `verify.*` real estate | #8124 rewrites `verify.cpp` hunks at `-621,6`, `-5901,7`, `-5963,7`, `-7473`… ; #10861 edits `-623,16` (**inside #8124's 621–639 hunk**) and #11204 edits `-5915,6` (**inside #8124's 5901–5908 hunk**), plus both share `verify.hpp` (#8124 `@248` vs #11204 `@280`) and `verify_kernels.cu`. | Three-way conflict in the same file, and #8124 is the worst bet to pay for: oldest (Dec 5), `dirty`, +3269/−1040, and its parity/throughput evidence is **AMD only** (`RX 6800 gfx1030 + MI50 gfx906`, HIP 5.7 COv5) with an acknowledged `ERR mtp prefill: out of memory` failure mode on MI50. **Park it:** it is still the only model-agnostic multi-GPU pipeline-overlap win, but it must be rebased *on top of* #10861 and #11204 to coexist, and it has no NVIDIA measurement. |
+
+### 6.2 Same file, disjoint hunks → no conflict, both kept (evidence)
+
+| File | PRs and hunk ranges |
+| --- | --- |
+| `engine/src/program/generate.cpp` | #8124 `14113–24036` · #10842 `15765`, `16433` · #11316 `3146`, `19439`, `27026–29107` · #10861 · #11204 — all region-disjoint |
+| `engine/src/core/conversation_state.cpp` | #10741 `416, 433, 480, 508, 711, 1006, 1079` vs #11316 `68`, `795` |
+| `engine/src/core/conversation_snapshot_test.cpp` | #10741 `@1`, `@693` (+64) vs #11316 `@571` (+19) |
+| `engine/src/prefill/kernels.cu` | #10969 `gdn_rec_tc` `2749`, `2777` vs #10779 `gdn_rec_quad2c_kernel` `3263` |
+| `engine/cmake/strata_gpu_engine.cmake` | #11085 `@1275` · #9921 `@1071` · #10861 `@412`, `@521` |
+| `engine/CMakeLists.txt` | #8124 `@235` · #11204 `@364` · #10861 `@169`, `@1444` |
+| `engine/src/core/expert_source.cpp` | #11204 `6065`, `6166` vs #10861 `5951` — disjoint hunks but the **same function** `expert_pool_dispatch_multi`; merge them together in review |
+| `terminal/data/settings-register.json`, `docs/SETTINGS.md`, `docs/DETAILS.md` | registry/doc *additions* by #8124 / #9921 / #11085 / #11316 — resolve by re-running the settings-register check |
+
+### 6.3 Final deduped model-agnostic stack (mutually non-overlapping)
+
+Order = suggested merge order; "NVIDIA" says whether it can do anything on an all-V100 CUDA box.
+
+| # | Change | NVIDIA-relevant? | Conflicts with the rest |
+| --- | --- | --- | --- |
+| #9916 | setup-test isolation of Pascal/Volta opt-in state | tooling | none |
+| #10842 | per-stage resident-slot sum for the default CPU prefill share | **yes** (serve, layer split) | none |
+| #10779 | GDN recurrence `__shfl_xor_sync` + streamed `q4` (−18.5 ms @16K) | **yes** (CUDA + HIP, no flag) | disjoint hunk vs #10969 |
+| #10969 | wire fused Q/K prep into the sm_75 GDN TC scan | only on sm_75 cards | disjoint hunk vs #10779 |
+| #11085 | `STRATA_HC_FAST` hyper-connection read (bit-exact, self-checked) | **yes** (sm_75 measured, sm_86 shown) | none |
+| #11268 | Windows HIP: submit verify graph early | Windows HIP only | none |
+| #10741 | HIP 2×8 MiB pinned bounce ring (up to 46× on fragmented D2H) | HIP only | disjoint vs #11316 |
+| #11316 | session format v3 — layer-split save/restore | **yes** | disjoint vs #10741 / #10842 |
+| #9921 | `native_expert_i8` `Q3_K`+`Q2_K` prompt experts (`=1`/`=2`) | sm_61-measured, Volta untested | disjoint hunks vs #11085 / #10861 |
+| #11204 | K/V-tail reuse for GPU experts + weight preserve | core code, HIP-measured | disjoint vs #10861 (same function — review together) |
+| #10861 | opt-in CUDA+HIP hybrid build **+** in-place pinned expert reads | inert unless `-DSTRATA_HYBRID=ON` | none left after dropping #10860 |
+| ~~#8124~~ | OSP `--pipeline-windows 2` | **parked** — rebase over #11204/#10861, needs NVIDIA numbers | `verify.hpp/cpp`, `verify_kernels.cu` |
+
+For the §5 picks, one extra overlap to know about: **#11014** touches
+`engine/include/strata/core/verify.hpp` (+4) and `engine/CMakeLists.txt` (+49), so it collides with
+#11204 (`verify.hpp` +3) and #10861/#8124 (`engine/CMakeLists.txt`) — take it last and on top. The Mistral
+trio #11306 / #11307 / #11308 are three disjoint files and stack cleanly; #11308 vs #10670 both edit
+`ncx_dsa_prefill.cuh` under different arch guards.
+
+---
+
+## 7. Adoption difficulty — batches
+
+Difficulty axis = **"get it running and trusted on this rig"**, not "will a maintainer merge it". Two
+operational facts drive it:
+
+- **`dirty` is the real cost** — the patch does not apply to `main` at `b931c3063`, so every dirty PR needs a
+  manual rebase. **`unstable` is mostly informational** — mergeable, only required status checks are failing;
+  you can still build it locally. (`draft` = upstream hasn't agreed the feature exists.)
+- Verification burden scales with what the author *didn't* run: multi-arch builds, Golden-36 KLD/top-1,
+  greedy/speculative lossless parity, A/B on real GPUs.
+
+Score components (used to place each PR, not printed per row): rebase needed `dirty` +3 · draft +1 ·
+size <100 / <600 / <2k / ≥2k = 0/1/2/4 · build-system or CMake touched +1 · arch-guard/multi-arch risk +2 ·
+core/multi-engine surface +1 · needs new flags + config +1 · needs a specific topology (P2P split, peer-pool,
+multi-card) +2 · author skipped parity/golden +2 · default-on without a switch +1.
+
+### Batch 0 — drop-in patches, no flags, minutes each (≤ +40 lines, additive)
+
+| PR | Batch score driver | What to check after building |
+| --- | --- | --- |
+| #11187 | +4/−4 one file, `unstable`, draft — 4-line stream-sync fix | 3-turn `--prefix-cache 1` on `--peer-device 1 --peer-pool` (`NCX_ASYNC_PROMO=1`) — the author's own repro |
+| #10840 | +6/−6 two files, `dirty` (trivial rebase), draft | mixed-rig `ncx` run: grouped path only engages on the probed `sm_120a` ordinal |
+| #10671 | +21/−7 one file, `dirty` (trivial) | `f16tc` off for `sm_75`; on V100 confirm the `sm == 70` branch is unchanged (author only measured 2080 Ti) |
+| #10547 / #10550 | +4/−4 and +4/−1, one file each, `unstable` | `ncx_arch.hpp` tables; Pascal-only relevance — `sm_60` guard must stay |
+| #11246 | +11/−7, `unstable` | `prefill_fused_iq_test --edge` on `Q4_K/Q4_K` + `Q5_K/Q4_K`; tile hash stable across tile 64/128 |
+| #10779 | +30/−21, `unstable`, no flag | GDN recurrence timing (`NCX_PROF`/`--ids 16384`), any arch |
+| #10969 | +13/−2, `unstable`, draft | only on sm_75 cards: log line `GDN tensor-core scan sm_75 active` + 0 non-finite lines |
+| #10842 | +37/−2, `unstable` | `serve` log: *"every expert is in the GPU cache … not armed by default"* |
+| #9916 | +10/−3, `unstable` | `python3 tools/check --only py-tools,docs` (test-state leak) |
+| #10579 | +32/−0 one file, `dirty` (trivial) | serve with a >4096-token prompt uses `prefill_super()` (fixes #10480) |
+
+**Total: ~2 h including rebuilds.** Nothing here changes numerics except #10969 (it *stops* non-finite output).
+
+> **STATUS (done):** all 11 Batch 0 PRs are applied. Modified files live in `v100/files/`
+> (repo-relative paths) with `v100/install.sh`, `v100/batch0_cumulative.patch` (+179/−58, 14 files), upstream
+> diffs in `v100/patches/`, and merge/validation notes in `v100/MANIFEST.md`. 7 applied clean, #10550 needed
+> `git apply -3`, and #10840 / #10579 / #10671 required manual conflict resolution against main (see
+> `v100/MANIFEST.md` "Manual merge decisions").
+
+### Batch 1 — the Volta payoff: single-file sm_70 kernel additions, default-on, additive diffs
+
+| PR | Score driver | Notes / verification |
+| --- | --- | --- |
+| **#11306** | +297/−**0**, 1 file, `unstable`; multi-arch unverified +2 | `ncx golden` vs your current binary, then the 4,096-token `kbench`/prof timing (63.7 → 25.1 ms). Kill switch `NCX_OLDTC2=0`. |
+| **#11307** | +227/−**0**, 1 file, `unstable` | same recipe; `NCX_GDP_V70=0`. Bit-exact claimed — verify with `ncx golden` byte-compare. |
+| **#11308** | +289/−29, 1 file, `unstable`; edits an existing file so it's the only one of the trio that can regress | `NCX_MQA_V70=0` / `NCX_IDX_V70=0` individually; expect attention 48.7 → 17.8 ms, top-k parity at 45K–131K. Conflicts with #10670 (`ncx_dsa_prefill.cuh`, different arch guard). |
+| #10847 *(if you run GGUF MXFP4 instead of `.strata`)* | 8 files, opt-in `STRATA_NC_FP16_TC=1`, cmake touched +1 | `nc_unit_test` MXFP4 grouped WMMA parity (`cos=1.0000000 rel_l2=0.000000`) then pp sweep 512..16384; decode should stay ~69–74 / 108–117 tok/s |
+
+**Total: ~1 day** — one build (`-DCMAKE_CUDA_ARCHITECTURES=70`, CUDA 12.8/12.9 to match the authors), one
+golden-parity run, one bench sweep. Highest win/difficulty ratio in the whole document (~2.75× summed
+prefill-kernel time per §5). **Main residual risk:** all three were measured on sm_70-only builds; do one
+multi-arch build (`61;70;75;80;86;89;90;120a`) before trusting them.
+
+### Batch 2 — opt-in flags, A/B required, 3–13 files (`unstable` unless noted)
+
+| PR | Why not Batch 0/1 | Verification you must do |
+| --- | --- | --- |
+| #11085 | `STRATA_HC_FAST=1`, 7 files, cmake + parity harness; sm_75-measured only | startup `fused_gr_check` self-check log; decode window timing at `sm_70` (never measured by author); it is bit-exact by construction |
+| #11136 | **on by default, no switch**, new `.cuh` + CMake target | confirm exact top-k equality vs baseline decode at 4K/65K/130K/240K, then decode tok/s |
+| #9921 | flag has levels (`=1`/`=2`), 13 files, cmake; **Volta never hardware-tested** | `STRATA_EXPERT_I8_KQUANTS=1` then `=2`: count trunk layers on INT8 (`STRATA_I8_COUNT=1`), greedy byte-identity at default, tile-4 shared-memory fallback on your card |
+| #11037 / #11038 | both `dirty` (rebase), **sm_80+ only** → irrelevant to V100, listed for Ampere boxes | `test_idx_i8_parity.cu` / `test_mqa_q8_topk_parity.cu`, then 377K cold prefill A/B |
+| #10661 / #10670 | Turing-only (`#10670` is `dirty`, −117 deletions); for mixed rigs | 48/48 greedy parity; prefill tok/s at 512/1K/2K/4K |
+
+**Total: ~1 day** for the two that matter on NVIDIA-and-Volta (#11085, #11136); the rest only if you have the hardware/quant mix.
+
+#### Batch 2 pre-flight — diff read on `b931c3063`, before building anything
+
+Patches pulled to `v100/patches/`: `pr11085.patch` (804 diff lines, 7 files +576/−16), `pr11136.patch` (314 lines,
+6 files +244/−1). Both apply **cleanly on bare `b931c3063` and on top of the applied Batch 0 + Batch 1 stack**
+(tested in a scratch worktree: batch0_cumulative + #11306 + #11307 + #11308, then each; cumulative result
+**25 files, +1361/−104**). So unlike several Batch 0 PRs, neither needs a rebase.
+
+**#11085 — `STRATA_HC_FAST=1`, serve path only.** Touches `engine/src/kernels/cuda/fused_gr.cu` (+294/−12),
+`engine/include/strata/kernels/fused_gr.hpp` (+3), `engine/cmake/strata_gpu_engine.cmake` (+6), new
+`engine/src/kernels/hc_fast_parity.cpp` (+228), `fused_gr_bench.cpp` (+10/−3), `docs/SETTINGS.md`,
+`terminal/data/settings-register.json` (+33). New kernels `gr_down_hcf_kernel` (`__launch_bounds__(32)`, one warp
+per row) and `gr_up_hcf_kernel` (`__launch_bounds__(32*W)`), guarded `#if defined(__CUDA_ARCH__) && __CUDA_ARCH__
+>= 700` — **V100 is inside the guard** (`__ldg` needs sm_70; Pascal falls back to a plain load with the same
+values). Opt-in via `std::getenv("STRATA_HC_FAST")`, and additionally gated by a runtime self-check in
+`fused_gr_check()`: it compares the fast read against the plain read **bit for bit at 1–8 tokens** and prints
+either `strata hc: CUDA70: STRATA_HC_FAST=1: the down projection a warp a row (one-warp blocks, ...)` or
+`strata hc: ... is off here: its read differs from the plain read`, auto-disabling on mismatch. That makes the
+serve-side risk about as low as it gets — a bad V100 behaviour is *self-disabling*, not silent. `NV` in
+`fused_gr_selftest` goes 7 → 8 (variant set 7 = HC_FAST). Verification is a real ctest: `hc_fast_parity --check`
+(registered in `strata_gpu_engine.cmake` next to `hc_persist_parity`). **Important operational consequence: this
+target lives in the full engine CMake, not the nemochonk-standalone tree our `baseline/build.sh:120` configures
+(`cmake -S engine/src/nemochonk`, targets `ncx strata-nemochonk nc_unit_test`).** So testing #11085 needs a
+full-engine build plus a serve container running our binary, which is only possible as our own image — per the
+m02261 constraint the ghcr engine stays untouched. Author's evidence: HC reads were 3.9 of 18.5 ms in a short
+decode window on a 3090 Ti; +3.6 % on a 2,354-token file rewrite (the steady case), +4.7/+2.6 % on essays, +0.2 %
+at 20K-prompt decode, +8.7 % (noisy) at 100K, prefill unchanged; sm_70 was **never measured**.
+
+**#11136 — parallel exact DSA top-k for decode, ncx only, no switch.** New `ncx/ncx_topk_par.cuh` (+144):
+`TKP_CHUNK = 4096`, `TKP_MAX_CHUNKS = 256` (so up to ~1M positions), three histogram passes (11+11+10 bits) to
+find the exact threshold key, then count / `k_tkp_scan<<<T, 256>>>` prefix scan / ordered emit, grid
+`(chunks, T)`; ties go to the lowest position exactly like `k_topk_det_fast`. Refuses (returns false, caller
+falls back) when `T <= 0 || T > 8 || pos_start < 4*TKP_CHUNK (=16384) || chunks > 256 || scratch too small`, and
+returns false under `STRATA_USE_HIP` — so prefill and everything else keep the old kernel. Call site
+`ncx_main.cu:4555` region: `if (topk_fast && T <= 8 && ncx::launch_topk_par(..., d_idx_topk_scratch,
+2052 + max_ctx, st)) {} else if (topk_fast) ...` — `topk_fast` is on unless `NCX_TOPK_FAST=0`
+(`ncx_main.cu:4552`), and `d_idx_topk_scratch` is allocated exactly `2052 + max_ctx` words at
+`ncx_main.cu:1913`. **Gotcha:** the callee needs `scratch_words >= T * (2048 + 8 + 2*256) = T * 2568`, so with
+`--ctx` below ~18500 the path silently never engages even at eligible depths; with our `--ctx 33120` runs it does
+engage. Test target `ncx_topk_test` is added in `engine/src/nemochonk/CMakeLists.txt` (202 cases, positions16384…1048568 plus a table of inputs it must *refuse*), `add_test` gated on `_nc_standalone OR
+STRATA_BUILD_TESTS` with `SKIP_RETURN_CODE 77` — i.e. buildable and runnable with our existing standalone build
+recipe, no new build plumbing.
+
+**The one thing that could make #11136 a regression here, not a win:** Batch 1's #11308 already rewrote the
+kernel this PR routes around — `pr11308.patch` turns `k_topk_det_fast` into a templated-block kernel and launches
+`if (T <= 8) k_topk_det_fast<1024><<<T, 1024, 0, st>>>` (`ncx_dsa_prefill.cuh`), which is the sm_70-tuned decode
+top-k we already measured at 1.4–1.5× (45K–131K). #11136 hijacks the same call site for `T <= 8 && pos_start >=
+16384`, so on a Batch 0+1+2 build the sm_70 kernel is **bypassed above 16K** in favour of a generic
+chunk-parallel one. The author's +26 % was measured against unpatched `main` (256-thread, one block per row), so
+the delta on our arm is genuinely unknown and could be negative. Consequently the A/B has to be depth-resolved
+(4K is unaffected either way; 8K uses the sm_70 kernel in both arms; 16K/32K is where the arms differ), and the
+call-site line is the only place the two PRs interact — the patches themselves stay textually disjoint
+(different files).
+
+**Cheapest way to decide if the build is worth it:** decode on this rig is expert-fetch/PCIe-bound beyond ~16K
+(§9.8: 3.51 GiB/s at 16K, 3.44 GiB/s at 32K, both `super 16384, S=4`), so the ceiling on any top-k win is its
+share of per-token GPU time. `NCX_PROF=1` on the existing `strata-exp:b1` arm at 16K and 32K prints the
+`dsa_idx` stage directly — one ~2 minute chat stop, no rebuild. If `dsa_idx` is a few % of a token, skip #11136
+for this rig and spend Batch 2 effort on #11085 (which attacks the serve path's largest short-decode stage and
+carries its own bit-exact self-check); if it is 15 %+ of a token, build the arm.
+
+> **STATUS (measured, §9.11): skip #11136 on this rig at the context lengths we can actually serve.** The probe
+> came back with `dsa_idx` at **7.2 % of GPU-timed time at 16K** and **8.6 % at 32K**, and that stage includes
+> the indexer score compute, not just the top-k #11136 replaces — so the absolute ceiling is `+7.2 % / +8.6 %`
+> even if top-k became free, against a Batch 1 baseline whose decode top-k is already sm_70-tuned. Revisit only
+> if this rig ever decodes at ≥ ~96K context (linear extrapolation puts `dsa_idx` near 15 % there).
+
+### Batch 3 — multi-GPU link changes: need topology + config, and quality is not settled
+
+| PR | Precondition / switch | Extra difficulty |
+| --- | --- | --- |
+| #10548 | `--peer-device 1 --peer-pool --peer-staged` + `NCX_PEER_PP=1` | 5 files, `unstable`; scratch-budget dependent — author saw decode slow down once the pool evicted 47–49 % of hot slots, so tune `0.35–0.55` scratch share yourself |
+| #10579 (Batch 0) | pairs with #10548 | — |
+| #11172 | `NCX_PEER_SUM=1`, **draft**, **not bit-identical** (97.89 % top-1, KLD 2.58e-03) | 4 files, tiny diff, but you own the numerics decision; its P2P branch has never run on hardware with real peer access — a V100 SXM2/NVLink box is exactly the missing test |
+| #10635 | `--prefill-pipeline 1` **requires a P2P layer split + fixed KV**; incompatible with GDP WY diagnostics | 3 files but `−143` deletions in `nc_engine.cu`; 8 quality labels differed vs serial, 8K decode −7.1 %; flagged incompatibilities with `dflash2` cross-GPU capture, `ensure_kv_mapped`, `cpu_pool1`; needs 4 cards to reproduce the 2.82–3.13× |
+| #11316 | session format **v3** (new files can't be read by old builds) | 9 files, `unstable`; test + `generate.cpp` save/restore paths; v2 is reserved for #2247 |
+| #10694 | `--layer-split K`, **`dirty`** (12 files, +302/−68), refuses `--peer-device`/`--peer-auto`/`--vision` | alternative two-card topology to `--peer-device`; measured only on 2× RTX A5000; 2K prompts get **slower** |
+| #10842 | — | already in Batch 0 |
+
+**Total: 2–4 days**, dominated by A/B runs at 8K/32K/64K and by re-deciding whether you accept
+non-bit-identical prefill (#10635, #11172). Order: #10548 + #10579 first, then #11172, then #10635.
+
+### Batch 4 — rebase campaigns / large surface (days → weeks; do not start without a free day)
+
+| PR | Surface | Blockers |
+| --- | --- | --- |
+| #11204 | 13 files, +529/−47, **draft**, core `verify.*`/`layer.cpp`/`expert_source.cpp` | no file conflict with Batch 3, but it edits the **same function** as #10861 (`expert_pool_dispatch_multi`) so land them as one review; HIP-measured only |
+| #10861 | 29 files, +3012/−63 | inert unless `-DSTRATA_HYBRID=ON` (Linux, refuses gfx906); do **not** also take #10860 (§6.1) |
+| #8124 | 15 files, +3269/−1040, **`dirty`**, Dec 5 | must rebase over #11204 and #10861 (§6.1); AMD-only evidence; `ERR mtp prefill: out of memory` case open |
+| #11236 | 10 files, +6016/−331 | needs scope issue #11235; dsv41 + `quant/x86`; the generic AVX2 dot kernels and the D2H DMA change are the reusable parts |
+| #11014 | **114 files, +34,943/−1,943** | Blackwell-oriented; collides with #11204 (`verify.hpp`) and #10861/#8124 (`engine/CMakeLists.txt`); take last/on top |
+| #10492 | 9 files, +867/−589, **`dirty`** | Pascal bring-up; `nc_serve.cpp` +600 new; the `__CUDA_ARCH__ < 700` guard detail matters to #11306 |
+| #11004 | 6 files, +1292/−5, **`dirty`**, **draft** | over the 600-line rule, **no scope-approved issue**, overlaps the **merged** #10799, human review unfinished — highest "not actually mergeable" risk in the doc |
+
+### Skip-list unless you run that model family
+
+glimmer (#11004, #10883, #11258, #11000, #11018, #11264) · dsv41 (#11134, #11330, #11250) ·
+HIP/AMD-only (#10741, #11268, #11153, #11276, #11277, #11066, #8886, #10954) · Metal/SYCL (#10795, #10794,
+#10793, #11123, #11166) — all of them are fine code, just not on a V100 CUDA box.
+
+### Recommended sequence for a 2–4× V100 SXM2 (NVLink) rig
+
+1. **Batch 0** (~2 h) — free correctness/throughput fixes, no numerics risk except #10969.
+2. **Batch 1** (~1 day) — #11306 + #11307 + #11308 together, then one multi-arch build. This is where the
+   ~2.75× Volta prefill gain lives.
+3. **Batch 2** — #11085, #11136 only.
+4. **Batch 3** in the order #10548 → #10579 → #11172 → #10635, each behind its flag, A/B'd at 8K/32K/64K,
+   and decide separately on the non-bit-identical ones.
+5. **Batch 4** only if you have spare days; **#8124 last**, rebased over #11204 + #10861.
+
+---
+
+## 8. Baseline harness
+
+Target box: the dual-V100 box (reachable from here; connection details are deliberately kept out of this
+report). Models live on its NVMe `/models` → container `/data`, build tree + corpus + results on its SSD
+`~/strata-baseline`. Note the constraint that shapes how this is
+run: this coding agent's own model is served **from that box on `:8080`**, so the two V100s are normally busy
+and **Mistral 5 Nano cannot run while the agent is serving** — `run_container.sh` detects that and refuses
+`serve|http|bench` until `--allow-busy`.
+
+`v100/baseline/` (Mistral 5 NemoChonk **Nano-95B-A7B** on the 2× V100-SXM2-16GB rig — 32 GB pooled, and note
+the host also carries a Quadro P1000 that must be excluded from every device list): `build.sh` builds a
+labelled binary set from one commit with `--patches none|batch0|batch1` in its own git worktree,
+`make_prompts.py` tokenises a fixed 4-prompt corpus with the pack's own Tekken v15 codec, `bench.sh` runs the
+arm matrix (`ncx bench` / `kbench` / `gen` / `golden`, interleaved rounds, clock snapshots), `summary.py`
+prints the table with % deltas and parity verdicts.
+
+`v100/baseline/docker/` builds the custom image **`strata-exp`** (`Dockerfile`, `entrypoint.sh`,
+`docker_build.sh`, `docker-compose.strata-exp.yml`, `run_container.sh`): builder
+`nvidia/cuda:12.8.1-devel-ubuntu22.04`, runtime `nvidia/cuda:12.8.1-runtime-ubuntu22.04` (both tags verified
+against the registry), named BuildKit contexts so nothing is added to the Strata repo, tags
+`strata-exp:<label>` and `strata-exp:<label>-<commit9>`, and `bench.sh --docker strata-exp:` runs the whole
+arm matrix against images instead of host binaries. `docker/run_container.sh` is the single command that
+preflights the host (docker/buildx, driver ≥ 570.26, an `sm_70` card, the nvidia container runtime — printing
+the toolkit install block if absent), clones Strata if missing, builds the image and brings the container up
+(keepalive / serve / http / bench), then verifies `ncx --version` and one `kbench` call.
+
+Verified here: all three Batch 1 patches apply cleanly on `b931c3063` (+813/−29, 3 files) and Batch 0 stacks
+on top of Batch 1 cleanly (17 files, +992/−87); `build.sh`'s CUDA-13 refusal, the harness guards and
+`summary.py` were exercised; the compose file passes `docker compose config`; the Dockerfile passes
+`docker build --check` with no warnings; and the entrypoint dispatcher, `run_container.sh` (keepalive,
+serve, immediate-exit detection) and the preflight chain were exercised on this host against a stub image.
+**Status update: the base arm has now been compiled on the box and measured - see §9.**
+
+## 9. First baseline number (arm `docker-base`, Ultra pack, 2026-12-26)
+
+Arm: image `strata-exp:base` (Strata `b931c30634583e5db46bb8ef95433b13d588c249`, `ARCH=70`, `patches=none`,
+`ptxas` spill/stack lines 0), pack `NemoChonk-Nano-95B-A7B-Ultra.strata` (50,699,124,736 B, sha256
+`ee07f145f15acf958082bae3028c328d13b88d1acc2140597dc1cffc2c84eb1c`, verified), `--ctx 32768`,
+`--ids 4096,16384`, `--gen 128`, `--peer-device 1`, corpus `prompts.json` = 4 prompts (185 / 139 / 118 /
+16,384 tokens). Result file `~/strata-baseline/results/docker-base/bench-base.json`, verbatim:
+
+```json
+{"prefill_tok_s":{"4096":545.1,"16384":776.7},"decode_tok_s":59.09,"decode_tokens":128,"vram_used_gib":15.52,"ram_used_gib":43.52,"ssd_reads":false,"ssd_read_count":0,"expert_hit_rate":0.7525,"expert_mode":"pool","expert_bytes_fetched_decode_gib":9.557,"max_ctx":32768,"tmax":1024}
+```
+
+Expert tier as it landed: `POOL 2924 exact-size hot slots + 128 scratch x 3.19 MiB (9.50 GiB VRAM, elastic
+VMM), pinned RAM 42.21 GiB, pageable RAM 0.00 GiB`; pack load 48.2 s (2924 hot experts seeded in 44.1 s);
+`READY: trunk 4.33 GiB + experts 9.50 GiB (pool) + state 0.03 GiB; GPU used 15.47 GiB of 15.77 GiB`.
+
+**The finding that matters for the hypothesis in §1: peer-direct did NOT engage.** `ncx` declined it explicitly:
+
+```
+[ncx] peer: peer plan: the two cards cannot hold all experts (experts 42.21 GiB, room 9.38 GiB on GPU0 + 14.56 GiB on GPU1)
+[ncx] peer: the experts do not fit the two cards; running the experts on GPU0 alone (as without --peer-device). NCX_PEER_STRICT=1 exits instead
+```
+
+So on 2x16 GB with **Ultra**, the second V100 sat idle and the extra capacity came entirely from the pinned-RAM
+tier: 15.52 GiB used on one card, 43.52 GiB RSS. NVLink peer-direct is therefore still untested on this rig;
+`--peer-device` alone is not enough, because the planner requires the whole expert set to fit in the two cards'
+combined room (`NCX_PEER_STRICT=1` makes that refusal fatal instead of silent).
+
+Sanity anchor, not a verdict: `engine/src/nemochonk/ncx/ncx_arch.hpp:280` records a single **V100-PCIE-32GB** at
+`PP4096 813.3 / dec 82.25 tok/s` with a 13,761-slot pool and `99.3%` expert hit. Here we got 545.1 / 59.09 at a
+**75.2%** hit (9.557 GiB fetched from host during decode, 0 SSD reads) - the shortfall tracks the hit rate, not
+a 5x architectural cliff. PCIe during prefill: 5.05 GiB/s at 4K, 3.52 GiB/s at 16K.
+
+Setup gaps found and fixed in the harness while getting there: the corpus builder needs the checkout's
+`terminal/` on the import path (now `STRATA_SRC`, exported by `run_container.sh` from the docker worktree) and
+the host `regex` module (`sudo apt-get install -y python3-regex`); `make_prompts.py` renders short probes of
+185/139/118 tokens (the 256/384/384 wording elsewhere is the design intent, not the token count).
+
+Next arms worth running, in order:
+1. `--peer-pool` (peer holds a tiered expert pool instead of all experts) with the same Ultra pack - the direct
+   test of "does peer-direct rescue 2x16 GB", with `NCX_PEER_STRICT=1` so a refusal cannot hide.
+2. `--peer-staged` / `--peer-share0 <frac>` if peer-pool refuses too.
+3. MTP on (`--dmtp5 /data/NemoChonk-Nano-95B/NemoChonk-Nano-95B-A7B-DMTP5.strata`) for decode gain at equal quality.
+4. Then Batch 0 as `docker-b0` for the patch-vs-base delta.
+
+### 9.1 Arm `docker-base-peerpool` - peer-direct DOES work, as a tier, and it is a trade
+
+Same image, same pack, same corpus, `NCX_EXTRA="--peer-pool"` + `--env NCX_PEER_STRICT=1` (so a refusal would
+abort rather than silently fall back to one card). The tier that engaged:
+
+```
+[ncx] experts: PEER-POOL (P2P), GPU1 14.56 GiB (4679 experts) + GPU0 POOL 9.47 GiB (2965 hot + 128 scratch, elastic VMM) + pinned RAM 27.65 GiB + pageable RAM 0.00 GiB
+```
+
+`NCX_PEER_STRICT=1` accepted it, i.e. `--peer-pool` does not require the whole expert set to fit in VRAM - the
+peer card holds a tier, which is exactly what §9 showed `--peer-device` alone cannot do.
+
+| (Ultra, ctx 32768, gen 128) | `docker-base` (1 card + RAM) | `docker-base-peerpool` | delta |
+|---|---:|---:|---:|
+| prefill 4096 tok/s | 545.1 | 457.6 | **-16%** |
+| prefill 16384 tok/s | 776.7 | 479.0 | **-38%** |
+| decode tok/s | 59.09 | **68.62** | **+16%** |
+| expert hit rate | 0.7525 | 0.7854 | +3.3 pts |
+| expert bytes fetched during decode | 9.557 GiB | **2.453 GiB** | **-74%** |
+| host RAM (RSS) | 43.52 GiB | **29.06 GiB** | -33% |
+| VRAM on the lead card | 15.52 GiB | 15.49 GiB | - |
+| pack load | 48.2 s | 31.3 s | -35% |
+
+Read: the peer tier is a **decode and footprint** win - decode gets 16% faster while touching 4x less host
+memory, because 4,679 experts sit P2P-reachable on the second card instead of in pinned RAM. Prefill is where it
+*pays* for that: a 4K/16K prefill pulls in far more distinct experts than decode does, and pulling them from the
+peer tier costs more than pulling them from host RAM in bulk (note the single-card arm's `[pp-pool]` staging path
+ran at 5.05 GiB/s at 4K and still beat peer-pool on prefill). So on 2x16 GB the honest summary is not "peer-direct
+rescues prefill" - it is **"peer-pool buys +16% decode and 14 GiB less RAM, and costs 16-38% prefill"**.
+
+That makes the arm selection a workload question, not a capability question: decode-heavy, latency-sensitive,
+multi-turn serving should run `--peer-pool`; long-document prefill throughput should run the single-card pool.
+The open follow-ups, in order: (1) `--peer-staged`, which is meant to overlap the peer tier instead of waiting on
+it - the obvious candidate to keep the decode win without the prefill loss; (2) repeat peer-pool with
+`BENCH_IDS=4096` to confirm the loss grows with context length rather than being a fixed setup cost; (3) MTP
+(`--dmtp5`) on both arms; (4) Batch 0 (`docker-b0`) for the patch delta.
+
+Operational note: the run was taken with `baseline/first_bench.sh`, which stopped the container owning the cards
+and restarted it afterwards (it did, and the chat recovered); the results JSON is owned by root because the
+container writes it.
+
+### 9.2 Arm `docker-base-peerstaged` - refuses on 2x16 GB, so it is not testable here
+
+`NCX_EXTRA="--peer-staged"` with the same image/pack/corpus and `NCX_PEER_STRICT=1`. After the normal plan and
+trunk upload, the peer planner refused and `NCX_PEER_STRICT=1` did what it says - the engine exited, 7 s after
+start, with no numbers:
+
+```
+[ncx] PLAN: context 0.78 + trunk 4.33 + state 0.03 (kv_max 0.31 elastic) + scratch 0.80 + experts 9.45 (pool 3035) = 15.39 GiB of budget 15.77 GiB
+[ncx] trunk uploaded: 4.33 GiB in 4.0s
+[ncx] peer: peer plan: the two cards cannot hold all experts (experts 42.21 GiB, room 9.38 GiB on GPU0 + 14.56 GiB on GPU1)
+```
+
+That answers the §9.1 follow-up (1) without any measurement: **`--peer-staged` belongs to the same family as
+`--peer-device`, not `--peer-pool`.** Both demand that the entire expert set (42.21 GiB) be resident across the
+two cards; `room 9.38 + 14.56 = 23.94 GiB` is a hard VRAM ceiling that no context length or VMM setting changes,
+so on 2x16 GB with the Ultra pack neither flag can ever engage. Only `--peer-pool` tiers, which is why it is the
+only peer mode that runs here. `--peer-staged` would need a pack whose experts fit in ~24 GiB (a smaller variant,
+or a 2x48 GB rig).
+
+This also confirms, the hard way, that `NCX_PEER_STRICT=1` really does exit on a refused peer plan: in
+`docker-base` and `docker-base-peerstaged` the refusal line appears either way, and only the strict arm produced
+no output.
+
+Harness fix from this arm: `baseline/docker/run_container.sh` used to print `wrote <path>` and return 0 after a
+`docker run` that wrote nothing, and `first_bench.sh` then logged `arm finished`. Both now check the JSON exists
+and propagate the failure (`bench FAILED (docker rc=N): ... was not written` / `arm FAILED (run_container rc=N)`).
+Downtime for this arm: stop 07:33:24 -> `Strata is serving.` 07:34:36 = **1 min 12 s**.
+
+### 9.3 Arm `docker-b0` - Batch 0 is a small decode win and a 21% loss on prompts over 4096 tokens
+
+`docker_build.sh --label b0 --patches batch0` (6 min on 36 cores; the compile is only 41 build steps), patch
+correctness confirmed by the build itself:
+
+```
+applying Batch 0
+source: b931c3063  patches: batch0   14 files changed, 179 insertions(+), 58 deletions(-)
+```
+
+Same pack, same corpus, same flags as `docker-base` (`--peer-device 1`, no pool/staged, so the GPU0 expert pool
+falls back exactly as in the base arm), `--skip-build`, `ARM=b0`. Result: `/home/aibox/strata-baseline/results/docker-b0/bench-b0.json`.
+
+| (Ultra, ctx 32768, gen 128) | `docker-base` | `docker-b0` | delta |
+|---|---:|---:|---:|
+| prefill 4096 tok/s | 545.1 | 552.9 | +1.4% |
+| prefill 16384 tok/s | 776.7 | **615.0** | **-20.8%** |
+| decode tok/s | 59.09 | 60.22 | +1.9% |
+| expert hit rate | 0.7525 | 0.7525 | 0 |
+| expert bytes fetched during decode | 9.557 GiB | 9.557 GiB | 0 |
+| host RAM (RSS) | 43.52 GiB | 43.52 GiB | 0 |
+| VRAM lead card | 15.52 GiB | 15.52 GiB | 0 |
+
+The memory/hit-rate/decode numbers are bit-identical, so this is not noise in the expert tier - only the long
+prefill moved. The `[pp-pool]` lines during the 16K prefill show exactly why:
+
+```
+base:  prefill chunk 4096 (super 12288, S=3, ...)   restored 975 experts   PCIe 72.29 GiB in 20.57s = 3.52 GiB/s, 24774 expert copies
+b0:    prefill chunk 4096 (super 4096,  S=1, ...)   restored 967 experts   PCIe 144.49 GiB in 26.12s = 5.53 GiB/s, 49516 expert copies
+```
+
+Batch 0 moved **2.0x the expert bytes** (144.49 vs 72.29 GiB; 49,516 vs 24,774 copies) and pushed PCIe 57% harder
+(5.53 vs 3.52 GiB/s), and still lost, because the super-batch collapsed from `S=3` (three 4K chunks sharing one
+expert upload) to `S=1` (one upload set per chunk). Same 967 hot slots, same 33% eviction - the loss is purely
+lost cross-chunk expert reuse.
+
+Attribution so far: NOT #10579 - its hunk sits in `engine/src/nemochonk/ncx/ncx_serve.inc:777` (`use_super`,
+`super_cap = max(e.pp_T, e.pp_super_T)`, `prefill_super(...)`) and only runs in the serve loop, which `bench`
+does not enter. The leading suspect is **#10671** (@oberdfr, "pin h_lat/h_ycpu on CUDA, restrict f16tc to sm_70, and
+improve pool staging"), whose hunk in `engine/src/nemochonk/ncx/ncx_main.cu` replaces
+the fixed staging-slot count with auto-grow ("Grow dynamic staging slots up to 256 using spare borrowed pool
+headroom", gated off when `NCX_PP_STAGE` is set): base's log printed `+ 64 staging slots (0.20 GiB), scratch
+region now 192 slots` while b0's prefill shows `84 stg groups` against base's `140`.
+
+Cheap probe (no rebuild needed): `BENCH_IDS=16384 ARM=b0-stage64 ./first_bench.sh --yes --label b0 --patches
+batch0 --skip-build --env NCX_PP_STAGE=64`. Setting the env makes #10671 take the `stage_env_set` branch, which
+is base's behaviour; if 16K returns to ~777 tok/s the regression is bisected to #10671 in one 2-minute arm.
+
+Correction to an earlier note: the base build's log was reported as `ptxas spill/stack lines: 0`, but
+`grep -c "ptxas info" logs/docker-base.log` = 0 vs 4,203 for b0 - the base log contains no ptxas output at all,
+so "0 spills" was an artifact of a log with no verbose ptxas, not a result. In b0, 23 kernels spill (16-24 bytes
+each): `k_kquant_moe_w1_batched_q8<NcQuantType>` variants, `k_add_f32`, `k_quant_bf16_to_act_img`, all `sm_70`.
+An apples-to-apples base comparison needs a `--no-cache` base rebuild with `NEMOCHONK_PTXAS_VERBOSE=ON`.
+
+Downtime for this arm: stop 09:49:39 -> `Strata is serving.` 09:52:12 = **2 min 33 s**.
+
+### 9.4 Probe `docker-b0` + `NCX_PP_STAGE=64` - #10671's staging auto-grow was the whole regression
+
+Same `strata-exp:b0` image, no rebuild, just `--env NCX_PP_STAGE=64` (base's staging-slot count) and
+`BENCH_IDS=16384`. JSON: `/home/aibox/strata-baseline/results/docker-b0-stage64/bench-b0-stage64.json`.
+
+| 16384-token prefill | tok/s | expert traffic during the prefill | super-batch |
+|---|---:|---|---|
+| `docker-base` | 776.7 | 72.29 GiB, 24,774 copies, 3.52 GiB/s | `super 12288, S=3` |
+| `docker-b0` (auto-grow) | 615.0 | 144.49 GiB, 49,516 copies, 5.53 GiB/s | `super 4096, S=1` |
+| `docker-b0` + `NCX_PP_STAGE=64` | **910.0** | **36.15 GiB, 12,387 copies, 2.07 GiB/s** | `super 16384, S=4` |
+
+Decode with the env set: 60.16 tok/s, hit rate 0.7525, VRAM 15.52 GiB, RAM 43.52 GiB - i.e. identical to the
+plain b0 arm and to base in every dimension except long-prompt prefill.
+
+So Batch 0 was never a Volta regression; **#10671 alone cost 33% of the long-prompt prefill** (615.0 vs 910.0).
+
+> Correction (2026-12-27): §9.3 wrote the suspect up as **#10842**. It is **#10671**. Confirmed mechanically —
+> `grep -l "NCX_PP_STAGE\|Grow dynamic staging slots" v100/patches/*.patch` hits only `pr10671.patch`, and its
+> hunk at `ncx_main.cu:2712` (`Engine::pp_begin`) is exactly the `stage_env_set` branch this probe flips. #10842
+> touches `share_rules.hpp` / `generate.cpp` (the Qwen/shared-engine CPU prefill share), never `ncx_main.cu`.
+> The measurements are unaffected — the pin was always the right lever — but the upstream note belongs on #10671.
+With its staging-slot auto-grow disabled, the engine keeps the scratch layout that lets the whole 16K prompt ride
+as a single `S=4` super-batch, so the expert set crosses PCIe once (36.15 GiB - a quarter of the auto-grow arm,
+half of base) and prefill lands **+17.2% over base**. With auto-grow to 256 slots the super-batch collapses to
+`S=1` and pays one upload set per 4K chunk.
+
+Recommendation for this rig: hold `NCX_PP_STAGE=64` in the b0 (and later b1) arms - it is one `--env`, no rebuild -
+and upstream a note on #10671 that its auto-grow must not eat the `pp_lm` super-batch headroom on 16 GB cards.
+Remaining check before this becomes the default arm: rerun with `BENCH_IDS=4096,16384` under the env to confirm
+the 4K prefill (552.9 in plain b0, 545.1 in base) is also unaffected.
+
+Downtime: stop 10:16:28 -> `Strata is serving.` 10:18:46 = **2 min 18 s**.
+
+Harness nit fixed while writing this: bench results land in `results/docker-$ARM/` (run_container.sh:329-330,
+`ARM="${ARM:-$LABEL}"`, `OUT="$ROOT/results/docker-$ARM"`) but `first_bench.sh` logged the `$LABEL` directory,
+which sent you to an empty dir after any arm with a custom `ARM`.
+
+### 9.5 Arm `docker-b0-stage64-full` - Batch 0 accepted, with the env pin
+
+Same image/env as §9.4 but the full corpus ids (`BENCH_IDS=4096,16384`), to make sure pinning the staging slots
+didn't just move the loss onto the short path. It didn't:
+
+| (Ultra, ctx 32768, gen 128) | `docker-base` | `docker-b0` | `docker-b0` + `NCX_PP_STAGE=64` |
+|---|---:|---:|---:|
+| prefill 4096 tok/s | 545.1 | 552.9 | 551.7 (+1.2%) |
+| prefill 16384 tok/s | 776.7 | 615.0 | **926.8 (+19.3%)** |
+| decode tok/s | 59.09 | 60.22 | 60.22 (+1.9%) |
+| hit / decode bytes / VRAM / RAM | 0.7525 / 9.557 / 15.52 / 43.52 | identical | identical |
+
+The 4K prefill still runs `super 4096, S=1` (it is a single chunk - nothing to batch) with 35.53 GiB / 12,188
+copies, i.e. the same traffic as base; only the >4096 path changes, to `super 16384, S=4` at 36.15 GiB / 12,387
+copies.
+
+Run-to-run noise floor measured here, for judging future deltas: 16K prefill 910.0 (single-id run) vs 926.8
+(full run) = **1.8%**; 4K prefill 552.9 vs 551.7 = **0.2%**; decode 60.16 vs 60.22 = **0.1%**. Treat anything
+under ~2% on the long-prompt number as noise.
+
+**Decision: Batch 0 is adopted for this rig, with `NCX_PP_STAGE=64` as an arm default.** Every later arm benches
+with that env set, and the #10671 auto-grow issue gets an upstream note rather than a revert. Downtime for this
+arm: stop 10:34:32 -> `Strata is serving.` 10:37:16 = **2 min 44 s**.
+
+### 9.6 Arm `docker-b1-stage64` - Batch 1 nearly doubles long-prompt prefill
+
+`docker_build.sh --label b1 --patches all` (batch0 + batch1 = #11306 #11307 #11308), built while strata kept
+serving (~6 min, 41 build steps on 36 cores). The build echoes the combined diff, which adds up exactly:
+
+```
+applying Batch 0
+applying Batch 1 (#11306 #11307 #11308)
+source: b931c3063  patches: batch0+batch1   17 files changed, 992 insertions(+), 87 deletions(-)
+```
+
+(14 files +179/-58 from Batch 0, plus 3 files +813/-29 from Batch 1.) `ptxas spill/stack lines` 1059 vs 1049 for
+b0 - that counter includes the `0 bytes spill stores` lines ptxas prints for every kernel, so it is not a signal.
+
+Arm: `BENCH_IDS=4096,16384 ARM=b1-stage64 ./first_bench.sh --yes --label b1 --patches all --skip-build --env NCX_PP_STAGE=64`.
+JSON `/home/aibox/strata-baseline/results/docker-b1-stage64/bench-b1-stage64.json`.
+
+| (Ultra, ctx 32768, gen 128) | `docker-base` | b0 + env | **b1 + env** | vs base |
+|---|---:|---:|---:|---:|
+| prefill 4096 tok/s | 545.1 | 551.7 | **587.1** | +7.7% |
+| prefill 16384 tok/s | 776.7 | 926.8 | **1523.9** | **+96.2%** |
+| decode tok/s | 59.09 | 60.22 | 60.19 | +1.9% |
+| expert hit rate | 0.7525 | 0.7525 | 0.7531 | - |
+| expert bytes fetched in decode | 9.557 GiB | 9.557 GiB | 9.470 GiB | -0.9% |
+| VRAM / RAM | 15.52 / 43.52 | 15.52 / 43.52 | 15.53 / 43.53 | - |
+
+Mechanism, from the `[pp-pool]` lines - the transfer volume is **identical** to the b0 arm, only the wall time
+collapsed, so the gain is compute-side (the Volta TC kernels), not PCIe:
+
+```
+b0+env  16K: PCIe 36.15 GiB, 12387 expert copies, 17.15s = 2.11 GiB/s   -> 926.8 tok/s
+b1+env  16K: PCIe 36.15 GiB, 12387 expert copies, 10.22s = 3.54 GiB/s   -> 1523.9 tok/s
+b0+env   4K: PCIe 35.53 GiB, 12188 expert copies,  7.00s = 5.07 GiB/s   -> 551.7 tok/s
+b1+env   4K: PCIe 35.53 GiB, 12188 expert copies,  6.56s = 5.42 GiB/s   ->  587.1 tok/s
+```
+
+Decode is flat (60.19 vs 60.22) as expected: decode is bound by expert fetches from host RAM, and Batch 1 does
+not touch that path (hit rate and bytes fetched barely move). So on this rig Batch 1 is a **prefill** patch set:
+long-document ingestion and RAG-style prompts get ~2x, conversation latency is unchanged.
+
+Downtime: stop 11:45:08 -> `Strata is serving.` 11:47:32 = **2 min 24 s**.
+
+### 9.7 Quality gate design for patched arms (greedy token parity, `ncx gen`)
+
+`nc_unit_test` inside a container started **without** GPU flags is not a correctness signal - it happily prints
+`[PASS/CHECK] MXFP4 CPU(AVX2) vs GPU(CUDA): cos=0.0000000 max_abs=165231.906250` because `cudaSetDevice(0)`
+failed and the GPU side of the comparison is empty. Likewise `ncx gen --help` does not exist; `gen` swallows
+unknown args and fails with `open : cannot open`. The useful invocation (`cmd == "gen"` block,
+`engine/src/nemochonk/ncx/ncx_main.cu:5928` in the b1 worktree) is:
+
+```
+ncx gen --model <pack> --ctx 8192 --peer-device 1 --prompts <corpus>/prompts.json --max-prompts 6 --gen 96
+# prints: GEN <id> prefill N tok X.XXXs | decode M tok Y.YYYs (T tok/s) : <greedy token ids>
+```
+
+Greedy, seed-free continuation of the same rendered prompts, so the token-ID lines must match byte-for-byte
+between two images that are supposed to be numerically equivalent. The gate script `/tmp/gate.sh` (box) does:
+stop `strata` -> `gen` on `strata-exp:b0` -> `gen` on `strata-exp:b1` (both with `NCX_PP_STAGE=64`, same
+corpus/ctx) -> `diff` the `^GEN` lines + count `nan|inf|non-finite` -> `docker start strata`. Log:
+`~/gate-b0-b1.log`. Result pending (the terminal tab was closed before it could be read).
+
+That ad-hoc script is superseded by **`baseline/quality_gate.sh`** in the kit
+(`--a <image> --b <image> [--ctx --max-prompts --gen]`, verdict rc 0/1, logs to
+`$ROOT/logs/gen-<A>.vs.<B>-{a,b}.txt`), which encodes three traps this first run fell into:
+
+1. `--model` needs the **container** path: the pack lives at `$MODELS_HOST/...` on the host and `/data/...` in the
+   container; passing the host path gives `open /models/...: cannot open` and rc=1 with zero `GEN` lines in 8 s.
+   The script derives `PACK_IN="/data/${PACK#"$MODELS_HOST"/}"` and checks `[ -f "$PACK" ]` **before** stopping
+   strata, so a wrong path costs no downtime.
+2. `--ctx` must be >= the longest corpus prompt or `gen` aborts mid-corpus with
+   `prefill_super: pos=0 + M=16384 exceeds max_ctx=8192` and exit 4 - a silently shortened comparison. Default is
+   `--ctx 20480`, and the script prints `prompts compared: a=N b=N` so a truncated run is visible.
+3. `diff` on the raw `GEN` lines always differs, because the lines carry timings. The verdict compares only
+   `<id> <token ids>` (python, md5 over the joined stream) and exits `INCONCLUSIVE` when either side produced no
+   `GEN` lines - a missing-model failure must never read as a pass.
+
+**Gate result, `docker-b0` vs `docker-b1`, ctx 20480, 4 prompts x 96 greedy tokens, both rc=0:**
+
+```
+prompts compared: a=4 b=4
+non-finite lines: a=0 b=0
+md5 token stream: a=f3fd7874c1d239839198ae9e3d1867be  b=f3fd7874c1d239839198ae9e3d1867be
+VERDICT: IDENTICAL greedy token streams
+```
+
+Including `context_16384`, i.e. through the exact `S=4` super-batch path Batch 1 rewrites. Side measurement from
+the same logs - wall time of a real 16K prompt on the serve-side `prefill_prompt()` path: **17.191 s (b0) ->
+10.283 s (b1) = 1.67x**, while the 118-385-token prompts moved < 0.5% and decode at 16K context is unchanged
+(40.3 vs 40.4 tok/s; long-context decode is KV/attention-bound at ~40 tok/s, not expert-bound).
+
+So Batch 1 is cleared for adoption: same outputs, ~2x long-prompt prefill. Batch 0 + Batch 1 with
+`NCX_PP_STAGE=64` is the candidate serving config (`strata-exp:b1`).
+
+> **Status 2026-12-27: this config is parked, eval-only.** It was never baked into production, because production
+> runs the generic `strata` engine (0.1.84, no `NCX_PP_STAGE` in the binary) on Qwen3.8-Flash-Next, while these
+> arms are the `ncx` NemoChonk engine on the Ultra pack. Revival recipe, artifact inventory (image IDs, results
+> dirs, patch checksums by size) and the GPU-index trap: `v100/checkpoints/BATCH01_CHECKPOINT.md`.
+
+### 9.8 Decode vs context length for `strata-exp:b1` - the cliff is between 1K and 4K, not at 16K
+
+`baseline/decode_curve.sh` feeds `ncx gen` prompts of ascending depth (a prompt file built by repeating the
+longest corpus prompt, 16384 tokens, for anything deeper), so each decode number is taken at that depth instead
+of at `bench`'s pos ~185 after `[kv] reset`. Config: Ultra pack, `--peer-device 1`, `--gen 96`,
+`ctx=33120`, `NCX_PP_STAGE=64` (arm default), GPU0+GPU1, strata container stopped, 1 min 40 s of downtime.
+Raw: `logs/decode-curve-20261226-135002-strata-exp_b1_.txt`, json `logs/decode-curve-20261226-135002.json`.
+
+| depth (prompt tok) | decode tok/s | prefill tok/s |
+| --- | --- | --- |
+| `ncx bench` (pos ~185) | 60.19 | 587.1 (4K) / 1523.9 (16K chunked) |
+| 1024 | 55.7 | 235 |
+| 4096 | 43.7 | 642 |
+| 16384 | 43.2 | 1588 |
+| 32768 | 42.5 | 1550 |
+
+The shape is not the graceful attention-cost decay you would guess from "60 at short context, 40 at 16K":
+**~78% of the loss happens between 1K and 4K depth, and beyond 4K the curve is essentially flat** (43.7 ->
+43.2 -> 42.5 across 8x more context). A flat tail says something switched on, not attention growing. The
+likely mechanism is visible in the same log: KV growth is paid for out of the expert pool, and it climbs with
+depth - `[kv] elastic pool shrink: hot slots 2923 -> 2894` before the 16K case, `-> 2874`, then `-> 2859`
+(0.26 GiB total taken from hot experts by the 32K case). So deeper context = fewer resident experts = more
+decode misses to pinned RAM, which is a per-token cost that saturates once the pool has given up its margin.
+Second clue: prefill also plateaus (1588 -> 1550 tok/s from 16K to 32K) while total expert traffic doubles
+(`36.24 GiB / 10.32 s = 3.51 GiB/s` for the 16K prompt, `72.76 GiB / 21.12 s = 3.44 GiB/s` for the 32K one,
+both `super 16384, S=4`) - i.e. beyond 16K we are PCIe-saturated on this rig, not batch-limited.
+
+Open question worth a follow-up run: the drop is somewhere in (1024, 4096]. `--lengths "2048 3072 4096"`
+costs about a minute of the same container and would say whether it tracks a KV/pool threshold (which would
+make `--peer-pool`, which reserves `cap[1]` on the peer for KV instead of experts, a real lever for chat-depth
+decode) or a code-path switch. Note this is decode on the `ncx` greedy path; the chat container's serve path
+may behave differently.
+
+Lessons from writing the script (all three failure modes cost nothing but are worth recording):
+- `ncx gen` iterates the **top-level JSON array** of prompts (`engine/src/nemochonk/ncx/ncx_main.cu:5940`,
+  `j.arr`). Writing `{"prompts": [...]}` makes it run zero prompts and exit 0 with no output - a silent
+  success. The base corpus `corpus/prompts.json` is a plain list; copy that shape.
+- `--ctx` is argv-parsed with `atoi`, so a polluted command-substitution capture becomes `ctx=0`, which loads
+  fine (`kv_max 0.00`) and dies later with `elastic KV: address reservation failed`. Print builder notes to
+  stderr, take `tail -n1`, validate numerically.
+- A heredoc python block needs its own `import sys` - the numeric `|| die` guard caught it before any downtime.
+
+### 9.9 Same sweep with `--peer-pool`: long-context decode is expert-residency-bound, not attention-bound
+
+Same script, same pack, same depths, one extra flag (`--extra "--peer-pool"`, added to `decode_curve.sh` as
+word-split extra ncx flags). strata stopped 14:01:44, restored 14:03:55 (2 min 11 s). Raw:
+`logs/decode-curve-20261226-140144-strata-exp_b1_--peer-pool_.txt`, json
+`logs/decode-curve-20261226-140144.json`.
+
+| depth (prompt tok) | decode tok/s `--peer-device 1` | decode tok/s `+ --peer-pool` | prefill tok/s peer-device | prefill tok/s peer-pool |
+| --- | --- | --- | --- | --- |
+| 1024 | 55.7 | 61.4 (+10 %) | 235 | 451 (+92 %) |
+| 4096 | 43.7 | 60.8 (+39 %) | 642 | 556 (-13 %) |
+| 16384 | 43.2 | 62.5 (+45 %) | 1588 | 661 (-58 %) |
+| 32768 | 42.5 | 64.0 (+51 %) | 1550 | 689 (-56 %) |
+
+Two things fall out of this that change the model of the rig:
+
+1. **Decode does not decay with context once residency is fixed - it slightly *improves*** (61.4 -> 60.8 -> 62.5
+   -> 64.0 across 32x depth). So on this rig long-context decode is dominated by expert misses to pinned RAM,
+   and the attention/KV term at 32K is close to noise inside that. §9.8's KV-shrinks-the-pool hypothesis was the
+   right instinct but the wrong knob: the fix is residency, and `--peer-pool` supplies it out of the *peer card*:
+   `[ncx] experts: PEER-POOL (P2P), GPU1 14.56 GiB (4679 experts) + GPU0 POOL 9.47 GiB (2964 hot + 128 scratch,
+   elastic VMM) + pinned RAM 27.65 GiB`. Residency jumps from 2923 experts to 7643 (of ~8192) and pinned RAM
+   drops 42.21 -> 27.65 GiB. The elastic pool still shrinks for KV (2964 -> 2944 -> 2923 -> 2907) but it now
+   matters ~nothing.
+   Also: 64.0 tok/s beats `bench`'s 60.19, so `bench`'s pos-185 figure is not a ceiling - it is a residency
+   average.
+2. **Prefill pays for it, and only at depth.** No `[pp-pool]` staging lines appear at all in this mode, and the
+   16K/32K prefills roughly double (10.32 s -> 24.80 s; 21.14 s -> 47.58 s), while the 1K prefill nearly halves
+   (4.36 s -> 2.27 s). So peer-pool's staging path is worse on large super-batches (consistent with §9.1's
+   `docker-base-peerpool` result: peer-direct works as a tier and is a trade, not a free lunch).
+
+The greedy token streams at ctx_16384 and ctx_32768 are byte-identical between the two modes (same leading
+`2480 1770 30918 5336 5906 188306 1413 1327 ...`), so this is a placement change, not a numerics change.
+
+Wall-clock reading for a chat turn (`TTFT + decode`), which is the only thing the user feels: at 4K depth
+peer-pool costs ~1.0 s of TTFT (7.36 s vs 6.38 s) and saves ~2.0 s on a 300-token answer (4.93 s vs 6.86 s) -
+a net win. At 16K it costs ~14.5 s of TTFT (24.80 vs 10.32 s) and saves only ~3.6 s on 500 tokens (8.00 vs
+11.57 s) - a clear loss. So the two modes
+should not be chosen globally: **chat depth -> peer-pool, long-prompt/RAG prefill -> peer-device**, and the
+crossover sits between 4K and 16K and wants pinning down (a `--lengths "2048 3072 4096 8192 12288"` sweep of
+both modes is ~4 min of container time). Note also that `ncx` decode graphs are enabled for `T<=8`, and this
+mode's prefill never shows the `S=4` super-batch, so if we adopt it we should check whether the long-prompt
+prefill loss is a policy issue (`NCX_PP_STAGE`, or a `--peer-pool` + super-batch interaction) rather than
+intrinsic.
+
+### 9.10 Where the `--peer-pool` crossover actually is (answer-length dependent), and a hard constraint
+
+`baseline/crossover_sweep.sh` (Orin `v100/baseline/`, synced to `aibox:~/v100/baseline/`) runs both placements
+against ONE chat-container stop, then reports wall clock per turn. Ran 14:15:00 -> 14:18:12 UTC (**3 min 12 s**
+downtime), `strata-exp:b1`, `--lengths "2048 3072 4096 8192 12288"`, gen 96, `ctx=12640`,
+`NCX_PP_STAGE=64`. Raw json: `logs/decode-curve-20261226-141505.json` (A = `--peer-device 1`) and
+`logs/decode-curve-20261226-141639.json` (B = `--peer-device 1 --peer-pool`).
+
+| depth | A decode | B decode | A prefill | B prefill |
+| --- | --- | --- | --- | --- |
+| 2048 | 45.9 | 58.8 | 328 | 480 |
+| 3072 | 46.1 | 63.4 | 495 | 573 |
+| 4096 | 43.3 | 62.1 | 650 | 595 |
+| 8192 | 43.9 | 62.0 | 1183 | 627 |
+| 12288 | 43.9 | 64.7 | 1438 | 652 |
+
+Turn time = TTFT + answer decode (seconds; letter = winner):
+
+| depth | 128 tok | 300 | 512 | 1024 | 2048 | 4096 |
+| --- | --- | --- | --- | --- | --- | --- |
+| 2048 | 6.4 B | 9.4 B | 13.0 B | 21.7 B | 39.1 B | 73.9 B |
+| 3072 | 7.4 B | 10.1 B | 13.4 B | 21.5 B | 37.7 B | 70.0 B |
+| 4096 | 8.9 B | 11.7 B | 15.1 B | 23.4 B | 39.9 B | 72.8 B |
+| 8192 | 9.8 **A** | 13.8 **A** | 18.6 **A** | 29.6 B | 46.1 B | 79.1 B |
+| 12288 | 11.5 **A** | 15.4 **A** | 20.2 **A** | 31.9 **A** | 50.5 B | 82.2 B |
+
+So the crossover is not a single depth - it is a line in (prompt, answer) space, and the marginal arithmetic
+explains it: at 12288 depth mode A costs **0.70 s per 1000 prompt tokens** of TTFT, B costs **1.53 s**, while B
+saves **6.7 s per 1000 answer tokens**. Hence B wins below ~4K prompt at any answer length, and above that only
+when the answer is worth roughly `prompt * 0.83/6.7 ~= 0.12 x prompt`. Policy for the ncx path: **`--peer-pool`
+for prompt <= 4096, otherwise default placement, unless the expected answer is long (>= ~0.15 x prompt, e.g.
+>= 1024 tokens for an 8K prompt, >= 2048 for 12K+)**. Second observation from mode A: its TTFT is nearly flat
+from 2048 to 4096 (6.25 / 6.20 / 6.30 s) - at those depths prefill is dominated by fixed cost, and B's slower
+ramp is what crosses over, not A's decode being good.
+
+**Constraint, from the user (m02261): "We will not be editing the ghcr.io/niko1221/strata:latest-cuda12
+engine."** So the `strata-exp:serve-b1` overlay idea is dropped; adoption has to come from config/env on the
+stock image or from running our own build as a separate container. That constraint immediately bites, because
+`--peer-pool` is **ncx-only**: in the b1 worktree only `engine/src/nemochonk/ncx/ncx_main.cu:5309`
+parses it (`else if (a == "--peer-pool") peer_pool_arg = true;`), and the stock serve binary
+`0.1.84-linux-x86_64-cuda-cuda12/strata` exposes only `--peer-device N`, `--peer-reserve-mib N`,
+`--peer-slots N`, `--peer-adapt-swaps N`, `--peer-prefill-rows N` (`--help-advanced`; `grep -a` over the
+binary finds only `peer-device` / `peer-reserve-mib`). Read charitably, the serve peer tier is an *adaptive
+cache* (`--peer-slots`/`--peer-adapt-swaps`) rather than ncx's fixed residency split, so chat may already sit
+closer to mode B than this table suggests - that is now the open question, and it is answerable with env-only
+A/B on the stock container (`STRATA_SET=... peer-reserve-mib=1600`, `peer-slots`, `peer-prefill-rows`) plus
+restarts, which is the only class of change the constraint allows.
+
+### 9.11 Is there any headroom in the DSA decode top-k? No (`dsa_probe.sh`, arm `strata-exp:b1`)
+
+Before spending a build on Batch 2's #11136, measured what its stage actually costs here. New probe
+`baseline/dsa_probe.sh` (synced to `aibox:~/v100/baseline/`): `ncx bench` with **`NCX_PROF=1 NCX_BENCH_DEEP=1`**,
+where `NCX_BENCH_DEEP=1` (ncx_main.cu:5843/5866) keeps the cache of the last prefill and decodes from its end
+instead of from token ~185, so the `[prof]` phase table is taken at a real chat depth. One container run per
+depth (bench deep-decodes only at `--ids` `sizes.back()`, so depths cannot share a run); note the size-list flag
+is **`--ids`** (`ncx_main.cu:5259`), not `--prefill` as the in-code comment claims. `--reparse <dir>` re-runs the
+summariser over saved logs so parser fixes cost no GPU time.
+
+Downtime: first attempt died in **8 s** on the wrong pack path (`open /data/Mistral-5-Nano-95B-A7B-Ultra.strata:
+cannot open ...` — the real one is `/data/NemoChonk-Nano-95B/NemoChonk-Nano-95B-A7B-Ultra.strata`, derived from
+`PACK` exactly as `decode_curve.sh:23` does; the host-file check now runs before the container is stopped).
+Real run **15:02:31 -> 15:05:16 UTC = 2 min 45 s**, `strata` restored healthy. Logs:
+`logs/dsa-probe-20261226-150231/bench-{16384,32768}.{txt,json}`.
+
+| | @16384 (ctx 17408) | @32768 (ctx 33792) |
+| --- | --- | --- |
+| decode tok/s | 43.60 | 42.63 |
+| prefill tok/s | 740.5 | 780.4 |
+| wall ms/token | 22.94 | 23.46 |
+| total GPU-timed ms/token | 21.203 (92 % of wall) | 21.715 (93 %) |
+| expert hit / fetched | 0.654 / 5.576 GiB | — |
+| VRAM / RAM | 15.65 / 43.53 GiB | — |
+| pool layer step (1792 steps) | D2H+sync wait 330.2 us, host 55.4 us | 363.8 us / 50.8 us |
+
+Decode-phase GPU time per token (ms/token, % of GPU-timed), largest first:
+
+| phase | @16K | @32K | phase | @16K | @32K |
+| --- | --- | --- | --- | --- | --- |
+| `x_combine` | 4.982 (23.5 %) | 4.822 (22.2 %) | `x_w2` | 0.979 (4.6 %) | 1.037 (4.8 %) |
+| `g_in` | 3.387 (16.0 %) | 3.401 (15.7 %) | `moe_norm_up` | 0.961 (4.5 %) | 0.968 (4.5 %) |
+| **`dsa_idx`** | **1.535 (7.2 %)** | **1.857 (8.6 %)** | `g_fused` | 0.886 (4.2 %) | 0.888 (4.1 %) |
+| `mixer_gdp` | 1.404 (6.6 %) | 1.415 (6.5 %) | `dsa_mqa` | 0.549 (2.6 %) | 0.558 (2.6 %) |
+| `x_w1` | 1.314 (6.2 %) | 1.395 (6.4 %) | `mixer_dsa` | 0.525 (2.5 %) | 0.539 (2.5 %) |
+| `moe_router` | 1.317 (6.2 %) | 1.343 (6.2 %) | `ffn_dense` | 0.546 (2.6 %) | 0.531 (2.4 %) |
+| `x_prep` | 1.067 (5.0 %) | 1.128 (5.2 %) | `moe_experts` | 0.402 (1.9 %) | 0.407 (1.9 %) |
+
+**Verdict.** `dsa_idx` — the mark that covers *both* the indexer score compute and the top-k — is 7.2 % of
+GPU-timed time at 16K and 8.6 % at 32K. Since GPU phases already account for 92–93 % of the wall clock, the
+absolute ceiling on #11136 is **`+7.2 %` (16K) / `+8.6 %` (32K) even if top-k became literally free**, and the
+honest number is smaller because (a) only part of `dsa_idx` is top-k and (b) our Batch 1 arm's top-k is already
+the sm_70 `k_topk_det_fast<1024>` rewrite, which #11308 measured at 1.4–1.5× and which #11136 would *replace*
+above 16K. `dsa_idx` grows sub-linearly here (1.535 -> 1.857 ms for 2× depth, ~0.02 ms per 1K tokens), so even
+linearly extrapolating it only reaches ~15 % near 96K context — a length this pack cannot sustain (15.65 GiB VRAM
+already at 32K). **Skip #11136; keep the probe to re-justify that if the context ceiling ever moves.**
+
+The secondary finding matters more: the two biggest decode stages are **`x_combine` 23.5 %** and **`g_in` 16.0 %**,
+i.e. the expert-pool output path, not attention — which is exactly why the placement experiments (§9.9/§9.10,
++39–51 % decode from `--peer-pool`) moved the number so much more than any kernel-level patch would.
+
+*Probe-script lessons:* pack path must be derived from `PACK` (not hardcoded); the `[prof]` regex must allow
+`\s*` after `(` because decode prints `( 5.0%)` while prefill prints `(50.8%)` — without it every decode stage
+under 10 % was silently dropped and the table mixed prefill with decode numbers; percentages are now always
+recomputed against the decode `total GPU-timed`, never copied from the log (a prefill-only tag like `g_fast_pp`
+otherwise carries a prefill % next to a decode ms).
+
+
+### 9.12 Serve-side A/B of `STRATA_HC_FAST` — nothing measurable, and the harness had two traps (`hc_serve_ab.sh`)
+
+Batch 1's decode-only bench said HC up `+1.82 %` faster, HC down `+0.16 %`, and the counter-hypothesis was that a
+per-token hyper-connection re-read would only show its cost inside the serving stack (requests, checkpoints,
+peer tier). Tested with `baseline/hc_serve_ab.sh`: same image, same live launch config, our engine binary
+bind-mounted at `/opt/exp`, `serve.server --engine strata --config <copy of docker.json with exe+log redirected>`,
+arms = `STRATA_HC_FAST=0/1`, numbers taken from the engine's own `strata serve: prompt N tokens = R reused + X
+read ... , Y generated in ... (Z tok/s)` lines. Everything runs in one chat-stop window; `trap cleanup EXIT`
+restores the chat and waits for `docker inspect` health.
+
+**Trap 1 — device choice (cost four run attempts).** This box is `0: Quadro P1000 4 GiB, 1: Tesla V100-SXM2-16GB,
+2: Tesla V100-SXM2-16GB`. Our build binds to GPU index 0, the containers show the P1000 first, and the engine
+died with `strata generate: session state allocation failed`. `STRATA_TRACE=1` names it: `strata trace: 3717 MiB
+free after the CUDA context and the weight arena` (a 4 GiB card), `the session carve is 1368.9 MiB (context
+262144, window 10)`, `5 MiB free after everything before the session carve`. The failing call is the session
+`cudaMalloc` at `engine/src/program/generate.cpp:9799` (`session_bytes(g, o.max_context, K, 0, hi0, ...)`).
+Pinning `CUDA_VISIBLE_DEVICES` to the V100 UUIDs — even with `CUDA_DEVICE_ORDER=PCI_BUS_ID`, which is exactly
+what the live engine process carries — did *not* move it; hiding the P1000 with
+`NVIDIA_VISIBLE_DEVICES=<V100 UUIDs>` did, and the same binary then booted in **34 s**. The stock 0.1.84 engine
+picks a 16 GiB card by itself on `NVIDIA_VISIBLE_DEVICES=all`, which is why the live chat never sees this. Both
+scripts now select cards by `nvidia-smi --query-gpu=uuid,name,memory.total` (>= 12 GiB). Context size was a red
+herring: 262144, 131072, 65536, 32768 and 8192 all failed the same way. (`--shm-size` — the chat runs with 2 GiB
+vs docker's 64 MiB default — was a second suspect; it is mirrored now but was not the cause.)
+
+**Trap 2 — run bookkeeping.** The A/B/A sandwich repeats `hc=0`, and the runs list keyed arms by `hc-ctx`, so the
+third arm truncated the first arm's log file: run 4 measured `+1.0 %` with the drift control destroyed. Each arm
+now gets its own `engine-<hc>-<ctx>-<start#>.log` / `exp-...json` / runs-list tag.
+
+**Run 5** (`aibox`, 2026-12-27 02:36:16 -> 02:42:07 UTC, chat down 02:36 -> 02:41 within that, A/B/A, 4 measured
+greedy requests at `max_tokens=1024` + one warm-up + one ~8k-token prompt, pack `unsloth-ud-iq2_xs`,
+`ctx=same` = 262144; log `~/strata-baseline/logs/hcab5.out`):
+
+| arm | decode median tok/s | per-request decode (warm-up + 5) | long-prompt read-only prefill |
+| --- | --- | --- | --- |
+| `hc0` run 1 | **98.85** | 89.7 \| 110.8 91.3 110.5 90.2 106.4 88.0 112.6 63.9 | 1297.1 tok/s |
+| `hc1` run 2 | **97.20** | 89.4 \| 110.7 91.1 110.6 91.7 102.7 88.7 112.1 66.5 | 1294.0 tok/s |
+| `hc0` run 3 (control repeat) | **97.70** | 89.5 \| 110.6 91.2 110.7 90.2 104.2 89.3 117.3 73.2 | 1293.5 tok/s |
+
+Deltas vs the first `hc0`: `hc1` **−1.7 %**, the repeated control **−1.2 %** — i.e. the same configuration
+reproduces worse against itself than the switch does, so the switch's effect is inside the noise. Run 4
+(different boot, before the tag fix) said **+1.0 %**. The long-prompt read-only prefill is flat across all three
+arms within 0.3 % (1293.5–1297.1 tok/s), so the HC read is not a prefill cost either. The attach lines confirm the
+arms were what they claim (`strata hc: CUDA0: STRATA_HC_FAST=1: the down projection a warp a row ...` only in
+`hc1`).
+
+**Verdict.** Batch 1's decode-only `+1.82 %` does not survive into the serving path at this resolution: serve
+decode is dominated by other variance, per-request decode swings 64–113 tok/s *within one arm* (draft-acceptance
+noise under greedy + speculative decoding), which puts the resolution limit of this harness at roughly ±1–2 %.
+Serving throughput is not an argument for or against the Batch 1 fast path; keeping it as default-on stays
+justified by the decode-only bench, not by this. It also means the Batch 2 build (`#11085` + `#11136`, arm
+`strata-exp:b2`) is not worth its build + downtime cost for a *serve* win on this rig: the one Batch 2 stage that
+was measured directly (`dsa_idx`, §9.11) is 7–9 % of GPU-timed decode and the serve harness cannot resolve
+anything under ~2 %. Batch 2 stays env-only here (`STRATA_HC_FAST`, `STRATA_HC_GPU_READ`, `STRATA_HC_Q8`,
+`STRATA_PEER_HOT`) until a paired-interleave design is scheduled. To resolve a 1.8 % effect you would need interleaved paired arms
+(`0 1 0 1 0 1`), >= 10 requests per arm at >= 2048 tokens, and a paired-difference statistic — about 25–30 min of
+chat downtime, which is why that is a deliberate decision rather than a default.

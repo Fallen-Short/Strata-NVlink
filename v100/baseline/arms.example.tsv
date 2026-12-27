@@ -1,0 +1,25 @@
+# V100 NemoChonk baseline arm table for bench.sh --arms FILE
+# Tab-separated. Columns: name, binary, extra pack flags, extra env (space separated).
+# The FIRST arm is the reference for every % delta and for the parity verdicts.
+# Columns may be empty; keep the tabs. '#' starts a comment.
+#
+# Columns:
+#   name      label used in the summary table and in results/<label>/<name>/
+#   binary    path to ncx (from build.sh: ~/strata-baseline/bin/<label>/ncx)
+#   flags     appended after --model/--ctx (e.g. "--peer-device 1 --vram-gib 28")
+#   env       NCX_/STRATA_ variables to export for that arm only
+#
+# --- baseline vs Batch 0 vs Batch 1 (sm_70 kernel trio, all default-on) ---
+base	/home/localai/strata-baseline/bin/base/ncx	--peer-device 1	
+b0	/home/localai/strata-baseline/bin/b0/ncx	--peer-device 1	
+b1	/home/localai/strata-baseline/bin/b1/ncx	--peer-device 1	
+b1_no_tc	/home/localai/strata-baseline/bin/b1/ncx	--peer-device 1	NCX_OLDTC2=0 NCX_GDP_V70=0 NCX_MQA_V70=0 NCX_IDX_V70=0
+#
+# --- switch-off arms for the Batch 0 changes that only show up under load ---
+#b0_no_stage_grow	.../bin/b0/ncx	--peer-device 1	NCX_PP_STAGE=64
+#b0_no_f16_trunk	.../bin/b0/ncx	--peer-device 1	NCX_F16_TRUNK=0
+#
+# --- GGUF MXFP4 variant instead of a .strata pack (different binary AND different PR: #10847) ---
+# bench.sh always passes "--model <PACK>", so for that arm point --pack at the .gguf and leave --model out here:
+#   bench.sh --pack /data/models/NemoChonk-Nano-95B-UD-Q4_K_XL.gguf --arms that.tsv ...
+#gguf_tc	.../bin/base/strata-nemochonk	--gpus 1 --peer-device 1 --peer-direct 1	STRATA_NC_FP16_TC=1
