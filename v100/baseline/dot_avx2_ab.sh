@@ -25,7 +25,7 @@ WORK="${WORK:-$HOME/dotab}"
 CPU="${CPU:-$(( $(nproc) > 3 ? $(nproc) - 3 : 0 ))}"
 PAIRS="${PAIRS:-7}"
 NB="${NB:-8}"; NT="${NT:-8}"; CHECK_ROWS="${CHECK_ROWS:-200000}"; REPS="${REPS:-7}"; ITERS="${ITERS:-2000}"
-FLAGS="-std=c++20 -O2 -mavx2 -mfma -mpopcnt -ffp-contract=off"
+FLAGS="-std=c++20 -O2 -ffp-contract=off"   # arch flags are per-file below; the source tiers #error if mixed
 
 die() { echo "dot_avx2_ab: $*" >&2; exit 1; }
 
@@ -64,14 +64,20 @@ build() {  # build <variant> <extra flags>
   rm -rf "$obj"; mkdir -p "$obj"
   local f o x jobs=0 rc=0
   while IFS= read -r f; do
-    x=""; case "$f" in *avx512*) x="-mavx512f -mavx512bw -mavx512vl -mavx512dq -mbmi2";; *avx2*) x="-mbmi2";; esac
+    x=""
+    case "$f" in
+      *avx512*) x="-mavx512f -mavx512bw -mavx512vl -mavx512dq -mavx512vnni -mbmi2 -mfma -mf16c";;
+      *avx2*)   x="-mavx2 -mfma -mbmi2 -mf16c";;
+      *avx.cpp) x="-mavx";;          # the AVX-only tier #errors if it sees AVX2/FMA/F16C
+      *) ;;
+    esac
     o="$obj/$(echo "${f#$src/}" | tr '/.' '__').o"
     ( g++ $FLAGS $extra $x -I"$src/engine/include" -I"$src/engine/src/quant" -c "$f" -o "$o" >"$o.log" 2>&1 ) &
     jobs=$((jobs + 1))
     if [ "$jobs" -ge 12 ]; then wait -n 2>/dev/null || wait; jobs=$((jobs - 1)); fi
   done < <(ls "$src"/engine/src/quant/*.cpp "$src"/engine/src/quant/x86/*.cpp)
   wait || rc=1
-  g++ $FLAGS $extra -I"$src/engine/include" -I"$src/engine/src/quant" "$HERE/dot_avx2_ab.cpp" \
+  g++ $FLAGS $extra -mavx2 -mfma -mbmi2 -mf16c -I"$src/engine/include" -I"$src/engine/src/quant" "$HERE/dot_avx2_ab.cpp" \
       "$obj"/*.o -o "$WORK/dotab_$v" 2>"$WORK/link-$v.log" || rc=1
   if [ "$rc" != 0 ]; then
     echo "dot_avx2_ab: $v build failed" >&2
