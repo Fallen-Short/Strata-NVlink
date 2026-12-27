@@ -70,7 +70,12 @@ def greedy_text(path: str) -> str:
     except FileNotFoundError:
         return ""
     keep = [ln for ln in lines if not ln.startswith("decode ")]
-    return "\n".join(keep)
+    # Timing must not count as content: two runs of the same arm on the same corpus differ in wall-clock
+    # only, and a sha over the raw text would call that a parity break (and hide a real one under noise).
+    text = "\n".join(keep)
+    text = re.sub(r"\d+(?:\.\d+)?s\b", "Ts", text)
+    text = re.sub(r"\(\d+(?:\.\d+)? tok/s\)", "(TOKS/s)", text)
+    return text
 
 
 def md5_set(path: str) -> dict:

@@ -8,15 +8,38 @@ say identical-or-not; this says *where and how much*, which is the number a deci
 PR #11172 (`NCX_PEER_SUM=1`) reorders expert-row summation - legal numerically, but the last bits move, so a
 greedy stream can diverge with nothing wrong. Author's numbers: 97.89 % top-1, KLD 2.58e-03.
 
-Text-level, not token-level: reports first divergence per prompt and overall agreement, which is enough to tell
-"differs at token ~400 on 1 of 4 prompts" from "differs immediately everywhere". Divergence is not error - report
-it beside the throughput delta and read the first one or two divergences before accepting a flag.
+Text-level and token-level: timings are normalised out first, then (when `ncx gen` printed an id list) the first
+diverging token position and overall token agreement are reported, beside the char-level view. That is enough to
+tell "differs at token ~400 on 1 of 4 prompts" from "differs immediately everywhere". Divergence is not error -
+report it beside the throughput delta and read the first one or two divergences before accepting a flag.
 """
 import argparse
 import re
 import sys
 
 MARK = re.compile(r"\n(?:(?:={3,}|-{3,}|#{3,})\n)")
+
+# `ncx gen` prints wall-clock on the same line as the continuation ("... prefill 185 tok 1.406s | decode 32 tok
+# 0.470s (68.0 tok/s) : 34 1073 2731 ..."), so comparing raw text reports a divergence at the first timing digit
+# every time. Neutralise timings before diffing, then diff the emitted ids separately when they are present.
+TIME = re.compile(r"\d+(?:\.\d+)?s\b")
+RATE = re.compile(r"\(\d+(?:\.\d+)? tok/s\)")
+IDSEP = re.compile(r"(?:\|\s*)?:\s")
+
+
+def normalize(text: str) -> str:
+    return RATE.sub("(TOKS/s)", TIME.sub("Ts", text))
+
+
+def ids_of(text: str):
+    """The emitted continuation as a list of token ids, when gen printed one ("... : 34 1073 2731")."""
+    tail = IDSEP.split(text, 1)
+    if len(tail) != 2:
+        return None
+    toks = tail[-1].split()
+    if not toks or not all(t.isdigit() for t in toks[:8] if t):
+        return None
+    return toks
 
 
 def blocks(path, tail_only):
@@ -44,11 +67,27 @@ def main():
     n = min(len(A), len(B))
     agree = 0
     for i in range(n):
-        a, b = A[i], B[i]
+        a, b = normalize(A[i]), normalize(B[i])
         if a == b:
             agree += 1
             print(f"block {i+1}: identical ({len(a)} chars)")
             continue
+        # token-level view first, when gen printed ids: "token 412 of 512 differs" is the decision-relevant
+        # number, "char 36 differs" is not
+        ia, ib = ids_of(a), ids_of(b)
+        if ia and ib:
+            m = min(len(ia), len(ib))
+            k = 0
+            while k < m and ia[k] == ib[k]:
+                k += 1
+            same = sum(1 for x, y in zip(ia, ib) if x == y)
+            if k == m:
+                print(f"block {i+1}: ids identical ({len(ia)} vs {len(ib)} emitted), text differs otherwise")
+            else:
+                print(f"block {i+1}: ids DIFFER at position {k} of {m}; token agreement {100.0*same/max(len(ia),len(ib)):.2f} % "
+                      f"(A[{k}]={ia[k]} B[{k}]={ib[k]})")
+                print(f"   A: {' '.join(ia[max(0,k-6):k+8])}")
+                print(f"   B: {' '.join(ib[max(0,k-6):k+8])}")
         lo, hi = 0, min(len(a), len(b))
         while lo < hi and a[lo] == b[lo]:
             lo += 1
