@@ -75,7 +75,9 @@ build() {  # build <variant> <extra flags>
     ( g++ $FLAGS $extra $x -I"$src/engine/include" -I"$src/engine/src/quant" -c "$f" -o "$o" >"$o.log" 2>&1 ) &
     jobs=$((jobs + 1))
     if [ "$jobs" -ge 12 ]; then wait -n 2>/dev/null || wait; jobs=$((jobs - 1)); fi
-  done < <(ls "$src"/engine/src/quant/*.cpp "$src"/engine/src/quant/x86/*.cpp)
+  done < <(ls "$src"/engine/src/quant/*.cpp "$src"/engine/src/quant/x86/*.cpp | grep -v '/sk_dispatch\.cpp$')
+  # sk_codecs.cpp and sk_dispatch.cpp define the same strata::quant::sk:: symbols (the project's CMake picks
+  # one or the other); keeping sk_codecs.cpp is what satisfies the refs from the other tiers.
   wait || rc=1
   g++ $FLAGS $extra -mavx2 -mfma -mbmi2 -mf16c -I"$src/engine/include" -I"$src/engine/src/quant" "$HERE/dot_avx2_ab.cpp" \
       "$obj"/*.o -o "$WORK/dotab_$v" 2>"$WORK/link-$v.log" || rc=1
