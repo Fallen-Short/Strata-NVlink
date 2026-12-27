@@ -27,7 +27,7 @@ commit + three Batch 1 commits, which made a drift failure say "Batch 0 broke" i
 | `0012` | #11306 | `55bacfdcc` | sm_70 FP16 WMMA grouped expert kernels | `95aff3765805` | clean |
 | `0013` | #11307 | `10c9945f9` | sm_70 GDP prompt-scan kernels | `c00f2d0edf56` | clean |
 | `0014` | #11308 | `526cc5e06` | sm_70 FP16 WMMA attention / indexer / top-k prefill | `ff3c48f373f5` | clean |
-| `batch3/peersum/0001` | #11172 | `d94e9da1e` | `NCX_PEER_SUM=1` — peer folds its expert rows into one row per token (≈10× less return traffic); **not bit-identical by design** | `79a094da4bba` | clean on top of `0001..0014`; exactly one `peer->dispatch(` call site to update |
+| `batch3/peersum/0001` | #11172 | `d94e9da1e` | `NCX_PEER_SUM=1` — peer folds its expert rows into one row per token (≈10× less return traffic); **not bit-identical by design** | `79a094da4bba` | clean on top of `0001..0014`; exactly one `peer->dispatch(` call site to update. **Measured 2026-12-27 on 2×V100 peer-pool + stage 64: prefill −0.56/−0.17/−0.23 % at 8K/16K/24K, decode −0.33 %, greedy identical ×3 rounds, golden activation dumps differ at identical sizes (last bits only) → not adopted, report §9.14** |
 | `batch2/0001` | #11085 | `0f5239c69` | `STRATA_HC_FAST` hyper-connection read (opt-in, no serve gain) | `19b436ab2f490406b99f221212af718716a37f94baad2c405152307c482c1a6b` | clean; **not a prefix** of the above |
 
 Branches kept in the local clone for reference: `batch0-perpr-b931c3063` (the 14 commits above),
@@ -90,9 +90,12 @@ Helper: `./apply_series.sh [--dir batch0-batch1|batch2] [--repo …] [--branch a
 ## What those builds measured (box ssh alias `aibox`, `~/strata-baseline`)
 
 `strata-exp:b1` = `4673089456d1`, `strata-exp:b0` = `8636d3a86dd4`, `strata-exp:base` = `739ea53d447e`,
-builder `strata-exp-builder:cu128` = `66f503516ee6`; `strata-exp:b1` `/opt/strata-exp/BUILD.json` =
-`ref=b931c3063… commit=b931c3063… patches=batch0+batch1 arch=70`.
-Results: `~/strata-baseline/results/docker-{base,b0,b0-stage64,b0-stage64-full,b1-stage64}`.
+`strata-exp:b3sum` (= b1 + #11172) = `d9b9296a0224`, builder `strata-exp-builder:cu128` = `66f503516ee6`;
+`strata-exp:b1` `/opt/strata-exp/BUILD.json` =
+`ref=b931c3063… commit=b931c3063… patches=batch0+batch1 arch=70`, and `strata-exp:b3sum`'s =
+`patches=batch0+batch1+0001-Batch-3-PR-11172-upstream-Niko1221-Strata-OPEN-at-ex arch=70` (same ref).
+Results: `~/strata-baseline/results/docker-{base,b0,b0-stage64,b0-stage64-full,b1-stage64}` and
+`~/strata-baseline/results/b3sum` (the #11172 A/B, report §9.14).
 Numbers + parity gate (IDENTICAL greedy streams, md5 `f3fd7874c1d239839198ae9e3d1867be`) in
 `v100/checkpoints/BATCH01_CHECKPOINT.md`; full write-up `SM70_V100_NVLINK_OPEN_PRS.md` §9.3–§9.7, §9.12.
 

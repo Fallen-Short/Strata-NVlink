@@ -1218,3 +1218,62 @@ outside the ±1.8 % floor, (2) decode stays inside ±1.8 %, and (3) `greedy_dive
 the continuations rather than at the first tokens, with the first divergences read and judged cosmetic. Otherwise
 the flag stays off, and §9.1's "chat depth → `--peer-pool`, long prefill → single-card pool" policy stands
 unchanged. Results go here as §9.14.
+
+### 9.14 Arm `b3sum` — `NCX_PEER_SUM=1` (PR #11172) measured: no prefill gain at all, so the flag stays off
+
+Two failed launches first, because both of them *reported success* and it is worth recording how:
+
+1. `arms.b3sum.tsv` was written space-separated while `bench.sh` reads the arm table with `IFS=$'\t'`
+   (`bench.sh:130`). The whole row landed in the name column, the image-tag column was empty, and docker got
+   `strata-exp:` — `invalid reference format`, rc=125 for every leg. Eight seconds later the summary printed
+   `IDENTICAL` + `clean`, because `summary.py` hashed two empty artifact sets and empty equals empty.
+   Fixed in the harness, not just the file: `bench.sh` now dies on an arm row with no binary/tag column and on a
+   non-zero `--version` probe, and `summary.py` prints `n/a (no data)` plus a `NO DATA` gate instead of
+   `IDENTICAL`/`clean` when either side has no artifacts.
+2. The parity tools diffed the **stopwatch**. `ncx gen` prints `… prefill 185 tok 1.406s | decode 32 tok 0.470s
+   (68.0 tok/s) : 34 1073 2731 …` — timings on the same line as the continuation — so `greedy_divergence.py`
+   put the first divergence at char 36 and `summary.py` called greedy parity broken on every run. Both now
+   normalise `Ns` / `(N tok/s)` out before comparing, and `greedy_divergence.py` additionally reports the token
+   level when an id list is present. This mattered: the real answer is the opposite of the reported one.
+
+Then the run, 2026-12-27 09:49:08 → 10:12:03 UTC (**23 min**, rc=0, 3 interleaved rounds, both arms
+`--peer-pool`, `NCX_PP_STAGE=64`, ids 8192/16384/24576 at `--ctx 32768`), driven by
+`v100/baseline/docker_ab_run.sh` (stops the serving container, waits for the cards, pins
+`NVIDIA_VISIBLE_DEVICES` to the sm_70 indices, always restarts it). `--skip-kbench` was used to cut the
+serving outage short, so kernel-class attribution is missing for this arm — deviation from §9.13's command.
+
+| arm | decode tok/s | vs pp_b1 | pp8192 | vs pp_b1 | pp16384 | vs pp_b1 | pp24576 | vs pp_b1 | hit | VRAM GiB | RAM GiB | greedy | golden |
+|---|---|---|---|---|---|---|---|---|---|---|---|---|---|
+| pp_b1 | 68.7 | — | 525 | — | 535 | — | 529 | — | 0.786 | 15.5 | 29.07 | REF | REF |
+| pp_b3sum | 68.5 | −0.33 % | 522 | −0.56 % | 534 | −0.17 % | 528 | −0.23 % | 0.787 | 15.5 | 29.07 | IDENTICAL | **DIFFERS** (4 files) |
+
+**Verdict against the rule pre-registered in §9.13: fail, flag stays off.** Condition (1) wanted prefill > +5 %
+at ≥2 of 3 sizes; every size moved *backwards*, by 0.17–0.56 %, i.e. inside the noise floor in the wrong
+direction. Condition (2) passed (decode −0.33 %), and condition (3) is moot: greedy continuations are
+byte-identical in all three rounds (`agreement: 1/1 blocks identical (100.0 %)` ×3). The cost of the experiment
+is therefore nil and the benefit is nil.
+
+The arm was genuinely measuring the patch, which is the part that makes the flat result informative:
+`results/b3sum/pp_b3sum/r1/env-post.txt` records `-e NCX_PEER_SUM=1` and image `strata-exp:b3sum`, and all four
+golden activation dumps changed bytes (`code_384.bin`, `context_16384.bin`, `prose_384.bin`,
+`retrieval_256.bin`) at *identical file sizes* — same shapes, different mantissas, exactly the last-bit
+reordering `k_peer_sum` + `k_combine_peer_sum` implies. So the summed path ran, moved the bits, and did not
+change a single token over 32-token greedy generations on the whole corpus (consistent with the author's own
+97.89 % top-1 / KLD 2.58e-03), and did not move time.
+
+Reading of the mechanism: #11172 collapses the peer transfer from ~10 rows/token to 1 row/token
+(`const size_t ny = (size_t)T * (sum ? 1 : 10) * 768 * 4;`), which only pays if the transfer is on the critical
+path. With `--peer-pool` + `NCX_PP_STAGE=64` on 2×V100 it is not: prefill at 8K–24K is sitting at ~525–535
+tok/s across the board, expert-hit 0.786 unchanged, and VRAM/RAM identical, so the stage-64 pool was already
+hiding the NVLink traffic behind compute. That is the difference from the author's setup — their numbers are on
+A5000-class cards with a different staging topology, where the transfer is the bottleneck.
+
+Open thread, not run here: the only regime where a 10× transfer cut could still matter on this box is one where
+the peer leg is exposed — i.e. smaller stage (so the pool drains before compute finishes) or a peer-config that
+cannot overlap. `NCX_PP_STAGE` sweep with `NCX_PEER_SUM=1` at 16/32 would answer it in one `bench.sh` run; given
+stage 64 is what our §9.4/§9.5 policy settled on, the expected value is low.
+
+Artifacts: `~/strata-baseline/results/b3sum/{summary.json,<arm>/r1..3/}`, build log
+`~/strata-baseline/logs/docker-b3sum.log` (image `strata-exp:b3sum` + `strata-exp:b3sum-b931c3063`,
+`BUILD.json` → `patches=batch0+batch1+0001-Batch-3-PR-11172-…`, `arch=70`), A/B log
+`~/v100/logs/b3sum-ab.log`. ptxas spill lines 1061 vs 1059 for `b1` — the patch added kernels, not spills.

@@ -13,10 +13,10 @@ Everything measured and built to run [`Niko1221/Strata`](https://github.com/Niko
 **2× Tesla V100-SXM2-16GB (sm_70, SXM2 NVLink)** rig: which upstream PRs matter, the patch kit that applies them,
 the container/benchmark harness that measures them, and the numbers that decide whether a batch is worth adopting.
 
-Status: **Batch 0 + Batch 1 adopted for eval work; Batch 2 closed (no serve win); Batch 3 = one experiment
-armed (`#11172`), and four parked** — `#10548` needs serve-path code that post-dates `BASE`, `#10635` needs a
-4-card P2P layer split, `#11316` is the layer-split session path we do not run, `#10694` conflicts upstream
-(triage with evidence: `docs/REPORT.md` §9.13).
+Status: **Batch 0 + Batch 1 adopted for eval work; Batch 2 closed (no serve win); Batch 3 closed — `#11172`
+measured with no gain, flag stays off — and four parked** — `#10548` needs serve-path code that post-dates
+`BASE`, `#10635` needs a 4-card P2P layer split, `#11316` is the layer-split session path we do not run,
+`#10694` conflicts upstream (triage with evidence: `docs/REPORT.md` §9.13; the measurement: §9.14).
 Working model today is Qwen3.8-Flash-Next (UD-IQ2_XS); Batch 0/1 numbers below are on the NemoChonk `Ultra` pack,
 which is the target model for the next phase — see `docs/CHECKPOINT-BATCH01.md` for the parked arm and its exact
 reproduction.
@@ -64,7 +64,7 @@ you did re-prove them: [`TESTED-RELEASES.md`](TESTED-RELEASES.md).
 | `docs/CHECKPOINT-BATCH01.md` | the parked Batch 0/1 arm: numbers, parity gate, one-page reproduction |
 | `v100/` | the patch kit — `files/` (14 modified files), `patches/pr<N>.patch`, `batch0_cumulative.patch`, `install.sh`, `MANIFEST.md` |
 | `v100/series/` | the same content as **14 `git am`-able commits, one per PR** (`0001..0011` Batch 0, `0012..0014` Batch 1) + `batch3/peersum/` (one PR on top of `b1`) + `PROVENANCE.md` (sha256s, the four hand-merge decisions, upstream merge status) + `apply_series.sh` + `DRIFT-LOG.md` |
-| `v100/baseline/` | container build/run (`docker/`, `docker_build.sh --extra-patch` for one-off PRs), benchmark arms (`first_bench.sh`, `bench.sh`, `arms.b3sum.tsv`, `decode_curve.sh`, `crossover_sweep.sh`), correctness gate (`quality_gate.sh`, and `greedy_divergence.py` for the deliberately-not-bit-identical flags), serve-side A/B (`hc_serve_ab.sh`, `probe_boot.sh`) |
+| `v100/baseline/` | container build/run (`docker/`, `docker_build.sh --extra-patch` for one-off PRs), benchmark arms (`first_bench.sh`, `bench.sh`, `arms.b3sum.tsv`, `decode_curve.sh`, `crossover_sweep.sh`), correctness gate (`quality_gate.sh`, and `greedy_divergence.py` for the deliberately-not-bit-identical flags), serve-side A/B (`hc_serve_ab.sh`, `probe_boot.sh`), and `docker_ab_run.sh` (stops the serving container, pins the sm_70 cards, always restarts it) |
 | `upstream/` | item 3: draft posts and the upstream-tracking status table |
 | [`BASE`](BASE) | the one upstream commit every number in this repo was measured against — machine-readable, one line |
 | [`TESTED-RELEASES.md`](TESTED-RELEASES.md) | which upstream releases our stack actually lands on, and which have never been built |
