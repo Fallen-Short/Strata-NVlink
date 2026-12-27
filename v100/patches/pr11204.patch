@@ -1,0 +1,933 @@
+diff --git a/engine/CMakeLists.txt b/engine/CMakeLists.txt
+index c47c1172d9e..289bc9a6088 100644
+--- a/engine/CMakeLists.txt
++++ b/engine/CMakeLists.txt
+@@ -364,6 +364,9 @@ if(STRATA_BUILD_TESTS)
+   add_executable(kv_grow_rules_test tests/core/kv_grow_rules_test.cpp)
+   target_include_directories(kv_grow_rules_test PRIVATE include)
+   add_test(NAME kv_grow_rules_test COMMAND kv_grow_rules_test)
++  add_executable(kv_tail_test tests/core/kv_tail_test.cpp)
++  target_include_directories(kv_tail_test PRIVATE include)
++  add_test(NAME kv_tail_test COMMAND kv_tail_test)
+   # STRATA_KV_EXPERT_BALANCE=1: joint single-GPU --batch KV-vs-expert residency optimizer + stream_opt 4096-cliff floor (header-only, no GPU)
+   add_executable(kve3_auto_test tests/core/kve3_auto_test.cpp)
+   target_include_directories(kve3_auto_test PRIVATE include)
+diff --git a/engine/include/strata/core/kv_grow_rules.hpp b/engine/include/strata/core/kv_grow_rules.hpp
+index 4763da4c6fa..a7b68d86e6c 100644
+--- a/engine/include/strata/core/kv_grow_rules.hpp
++++ b/engine/include/strata/core/kv_grow_rules.hpp
+@@ -3,7 +3,7 @@
+ // When --kv-grow is accepted at session init, every QSA pool lives in its own VMM range with physical memory for its
+ // first cells only (16,384 by default; layer.cpp). From then on a request may only run once its cells are mapped, so the
+ // K/V must be able to grow for the whole run. It grows in two ways: the expert cache gives it the chunks of slots just
+-// below the prompt path's loan (the experts there are given up), and when the cache has nothing to give, new VRAM.
++// below the prompt path's loan (the experts there are given up), and free VRAM (used first where supported).
+ // The cache can give slots only with a VMM range of its own, a residency table, an expert source to compute the given-up
+ // experts from, and a top above its floor; without one of those the K/V still grows, from new VRAM alone. (Before, the
+ // whole elastic K/V was switched off in that case while its pools stayed at their first cells, and a longer prompt wrote
+@@ -37,6 +37,17 @@ inline int64_t kv_grow_target(int64_t cells, int64_t step, int64_t max_context)
+     return std::min<int64_t>(max_context, (cells + step - 1) / step * step);
+ }
+ 
++/// Whole VMM chunks still needed from the cache after spending spare VRAM. Keep the requested
++/// reserve (at least 960 MiB) and one extra chunk for rounding. A failed memory query passes zero.
++inline int64_t kv_grow_cache_need(int64_t need, uint64_t free_bytes, uint64_t chunk, int64_t reserve_mib) {
++    if (need <= 0) return 0;
++    const uint64_t keep_mib = static_cast<uint64_t>(std::max<int64_t>(960, reserve_mib));
++    if (chunk == 0 || keep_mib > (free_bytes >> 20)) return need;
++    const uint64_t chunks = (free_bytes - (keep_mib << 20)) / chunk;
++    if (chunks <= 1) return need;
++    return need - static_cast<int64_t>(std::min<uint64_t>(chunks - 1, static_cast<uint64_t>(need)));
++}
++
+ struct KvColdCandidate {
+     float heat = 0.0f;
+     int32_t expert = -1;
+diff --git a/engine/include/strata/core/kv_tail.hpp b/engine/include/strata/core/kv_tail.hpp
+new file mode 100644
+index 00000000000..39642afb3b0
+--- /dev/null
++++ b/engine/include/strata/core/kv_tail.hpp
+@@ -0,0 +1,146 @@
++#pragma once
++#include <algorithm>
++#include <cstdint>
++#include <limits>
++#include <vector>
++#include <utility>
++
++namespace strata::core {
++constexpr uint64_t tail_align = 256ull << 10;
++struct TailSpan {
++    uint64_t base;       // start of one code array in a linear VMM pool
++    uint64_t mapped;     // contiguous mapped prefix, in bytes
++    uint64_t per_page;   // bytes in this array per logical page
++    uint64_t cells;      // tokens per logical page
++};
++struct TailBlob { size_t id; uint64_t bytes; };
++struct TailMove { size_t id; uint64_t bytes, address; };
++struct TailPlan {
++    std::vector<TailMove> moves;
++    uint64_t safe_cells = 0;
++    uint64_t bytes = 0;
++};
++
++// Allocate from high addresses. Use complete VMM chunks to protect the live
++// prefix, but place contiguous *blobs* across their internal boundaries.
++// Seek the largest protected token prefix for a first-fit decreasing placement.
++// Different arrays may use different numbers of bytes per logical page.
++inline TailPlan plan_tail(std::vector<TailSpan> pools, std::vector<TailBlob> blobs,
++                          uint64_t keep, uint64_t gran, uint64_t guard) {
++    constexpr auto max = std::numeric_limits<uint64_t>::max();
++    if (pools.empty() || blobs.empty() || !gran || guard > max - tail_align) return {};
++    std::sort(pools.begin(), pools.end(), [](auto a, auto b){ return a.base < b.base; });
++    uint64_t prev_end = 0;
++    for (const auto& a : pools) {
++        if (!a.base || a.base < prev_end || !a.cells || !a.per_page || a.mapped > max-a.base ||
++            a.base % gran || a.mapped % gran || a.mapped / a.per_page > max / a.cells) return {};
++        prev_end = a.base + a.mapped;
++    }
++    std::stable_sort(blobs.begin(), blobs.end(), [](auto a, auto b){ return a.bytes > b.bytes; });
++    auto place = [&](uint64_t floor) -> TailPlan {
++        auto free = pools;
++        TailPlan out;
++        out.safe_cells = max;
++        for (auto b : blobs) {
++            if (!b.bytes || b.bytes > max-guard-tail_align) return {};
++            const auto room = (b.bytes+guard+tail_align-1)/tail_align*tail_align;
++            bool placed = false;
++            for (auto& a : free) {
++                if (a.mapped < room) continue;
++                const auto start = (a.base+a.mapped-room)/tail_align*tail_align;
++                if (start < a.base) continue;
++                const auto capacity = (start-a.base)/gran*gran/a.per_page*a.cells;
++                if (capacity < floor) continue;
++                out.moves.push_back({b.id,b.bytes,start});
++                out.bytes += room;
++                out.safe_cells = std::min(out.safe_cells, capacity);
++                a.mapped = start-a.base;
++                placed = true;
++                break;
++            }
++            if (!placed) return {};  // no partial publication
++        }
++        return out;
++    };
++    auto best = place(keep);
++    if (best.moves.empty()) return {};
++    uint64_t hi = 0;
++    for (auto a : pools) hi = std::max(hi, a.mapped/a.per_page*a.cells);
++    // Heuristic: find a better feasible layout, never assume an untested fit.
++    while (best.safe_cells < hi) {
++        const auto mid = hi-(hi-best.safe_cells)/2;
++        auto candidate = place(mid);
++        if (candidate.moves.empty()) hi = mid-1;
++        else best = std::move(candidate);
++    }
++    return best;
++}
++
++// A reset may retain only the expert payload. Revalidate against the actual
++// code arrays and the protected token prefix, excluding scales and padding.
++struct TailReset {
++    using Interval = std::pair<uint64_t,uint64_t>;
++    std::vector<Interval> ranges;
++    uint64_t expected = 0, skipped = 0;
++    bool failed = false;
++
++    bool prepare(const TailPlan& plan, const std::vector<TailSpan>& spans,
++                 uint64_t gran, uint64_t required) {
++        constexpr auto max = std::numeric_limits<uint64_t>::max();
++        *this = {};
++        if (plan.moves.empty() || !gran || !plan.safe_cells || required > plan.safe_cells) return false;
++        std::vector<Interval> checked;
++        checked.reserve(plan.moves.size());
++        for (auto m : plan.moves) {
++            if (!m.bytes || m.address % tail_align || m.address > max-m.bytes) return false;
++            const auto end = m.address + m.bytes;
++            if (std::count_if(spans.begin(), spans.end(), [&](const TailSpan& a) {
++                if (!a.base || a.base % gran || a.mapped % gran || !a.per_page || !a.cells ||
++                    a.base > max-a.mapped || m.address < a.base || end > a.base+a.mapped) return false;
++                const auto pages = (m.address-a.base)/gran*gran/a.per_page;
++                return pages >= 1+(plan.safe_cells-1)/a.cells;
++            }) != 1) return false;
++            checked.emplace_back(m.address, end);
++        }
++        std::sort(checked.begin(), checked.end());
++        uint64_t last = 0, bytes = 0;
++        for (auto [lo,hi] : checked) {
++            if (lo < last) return false;
++            bytes += hi-lo;
++            last = hi;
++        }
++        ranges.swap(checked);
++        expected = bytes;
++        return true;
++    }
++
++    // Never submit a fill across a HIP VMM chunk boundary.
++    template<class Clear> void clear_chunk(uint64_t lo, uint64_t size, Clear clear) {
++        const auto end = lo + size;
++        auto it = std::lower_bound(ranges.begin(), ranges.end(), lo,
++                                   [](auto r, auto addr) { return r.second <= addr; });
++        for (; it != ranges.end() && it->first < end; ++it) {
++            if (it->first > lo && !clear(lo, it->first-lo)) failed = true;
++            const auto hi = std::min(end,it->second);
++            skipped += hi - std::max(lo,it->first);
++            lo = hi;
++        }
++        if (lo < end && !clear(lo, end-lo)) failed = true;
++    }
++};
++
++// Only visible to synchronous enqueue on the thread doing the single-GPU
++// session reset. Other callers (including poison flushes) still clear all.
++inline thread_local TailReset* active_tail_reset = nullptr;
++struct TailResetScope {
++    TailReset* previous = active_tail_reset;
++    explicit TailResetScope(TailReset* r) { active_tail_reset = r; }
++    TailResetScope(const TailResetScope&) = delete;
++    ~TailResetScope() { active_tail_reset = previous; }
++};
++
++// Any full pool clear invalidates even high, previously idle ranges.
++inline bool stale_tail(uint64_t saved, uint64_t now) { return saved != now; }
++uint64_t qsa_tail_epoch();
++std::vector<TailSpan> qsa_tail_spans();
++}  // namespace strata::core
+diff --git a/engine/include/strata/core/verify.hpp b/engine/include/strata/core/verify.hpp
+index 6dec098c3d3..bd1fa520333 100644
+--- a/engine/include/strata/core/verify.hpp
++++ b/engine/include/strata/core/verify.hpp
+@@ -280,6 +280,9 @@ class Verifier {
+     /// Is the zero-doorbell graph the one a batch window would run now (every expert of the stage in VRAM by the host
+     /// table)?  Looks at the table, as each window does.  (STRATA_ADMIT_MERGE_FIRST's gate.)
+     bool ar_live() { refresh_ar(); return ar_on(); }
++    // Serialized decode only. Keep the table address baked into the graph stable.
++    bool tail_capable() const { return all_resident_ && slot_off_d_ && hits_.slot_off; }
++    bool tail_offsets(int64_t first, int64_t count, const uint64_t* offsets);
+     /// STRATA_SPLIT_OVERLAP=1 (opt-in; stages on DIFFERENT devices only): the hand-off carries a ready flag (one
+     /// mapped word per hand-off buffer: host and device addresses).  The writing stage raises it from the GPU when
+     /// its hand-off is out (handoff_publish); the reading stage's window graph waits on it (wait_flag_ge) - so the
+diff --git a/engine/src/core/expert_source.cpp b/engine/src/core/expert_source.cpp
+index 8fe280202e7..a8ea35c91c1 100644
+--- a/engine/src/core/expert_source.cpp
++++ b/engine/src/core/expert_source.cpp
+@@ -6065,7 +6065,7 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
+                     kd = -1;
+                 } else if (slot >= 0) {
+                     kd = 0;
+-                    ptr = (unsigned long long) (d.cache_base + (d.cache_slot_off ? (size_t) d.cache_slot_off[slot]
++                    ptr = ((unsigned long long) d.cache_base + (d.cache_slot_off ? (size_t) d.cache_slot_off[slot]
+                                                                                  : (size_t) slot * (size_t) d.cache_blob));
+                 } else if (d.peer != nullptr && d.peer->has(d.layers, e)) {
+                     kd = 2;                        // multi-GPU: the second GPU computes it
+@@ -6166,7 +6166,7 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
+                 const int32_t e = ids[pcie_i0[q]], v = vic[j];
+                 if (use[e] < use[v] + d.fetch_margin) break;
+                 const int32_t slot = d.res_mut[lb + (size_t) v];
+-                P.dst2[q] = (unsigned long long) (d.cache_base + (d.cache_slot_off ? (size_t) d.cache_slot_off[slot]
++                P.dst2[q] = ((unsigned long long) d.cache_base + (d.cache_slot_off ? (size_t) d.cache_slot_off[slot]
+                                                                                    : (size_t) slot * (size_t) d.cache_blob));
+                 if (P.pcie_mode == 0) P.ptr2[q] = P.dst2[q];
+                 d.res_mut[lb + (size_t) v] = -1;   // kNotResident
+diff --git a/engine/src/core/layer.cpp b/engine/src/core/layer.cpp
+index ed6ecf8b2d8..a8dafa7fddd 100644
+--- a/engine/src/core/layer.cpp
++++ b/engine/src/core/layer.cpp
+@@ -66,6 +66,8 @@
+ #endif
+ #include <memory>
+ #include <vector>
++#include <atomic>
++#include "strata/core/kv_tail.hpp"
+ namespace strata::core {
+ namespace { bool g_shared_early = true; bool g_fused_gr = false; bool g_fast_attn = true; bool g_publish_kernel = true; bool g_fused_gdn = true; bool g_fast_select = true; }
+ namespace {constexpr int Q8K_BYTES_PER_BLOCK = 292;
+@@ -838,6 +840,7 @@ int64_t g_kv_elastic_init = 16384;
+ bool g_slot_kv_elastic = false;
+ int64_t g_slot_kv_elastic_init = 0;
+ struct ElasticPool {
++    int tail_v = -1;  // code array index, negative outside supported linear pools
+     strata::core::VmmRange range;
+     std::vector<uint64_t> off, per_slot;   // each array's offset in the range (whole chunks) and bytes per page slot
+     int64_t n_slots = 0, page_size = 0;
+@@ -1028,6 +1031,25 @@ uint64_t qsa_slot_kv_elastic_mapped_bytes() {
+         if (p && p->slot_mode) n += (uint64_t) p->range.mapped_count() * strata::core::vmm_granularity();
+     return n;
+ }
++static std::atomic<uint64_t> tail_epoch{0};
++uint64_t qsa_tail_epoch() { return tail_epoch.load(std::memory_order_relaxed); }
++
++std::vector<TailSpan> qsa_tail_spans() {
++    std::vector<TailSpan> spans;
++    if (!g_kv_elastic) return spans;
++    for (const auto& p : g_pools) {
++        if (!p) continue;
++        if (p->slot_mode || p->tail_v < 1 || p->page_size <= 0) return {};
++        for (int a : {0, p->tail_v}) {
++            if ((size_t)a >= p->off.size() || (size_t)a >= p->per_slot.size()) return {};
++            const uint64_t n = pool_array_mapped_chunks(*p, a);
++            spans.push_back({(uint64_t)(uintptr_t)p->range.base()+p->off[a],
++                             n*vmm_granularity(), p->per_slot[a], (uint64_t)p->page_size});
++        }
++    }
++    return spans;
++}
++
+ int64_t qsa_kv_elastic_cells() {
+     int64_t cells = std::numeric_limits<int64_t>::max();
+     for (const auto& p : g_pools) if (p && !p->slot_mode) cells = std::min<int64_t>(cells, pool_slots_mapped(*p) * p->page_size);
+@@ -1469,6 +1491,7 @@ uint64_t qsa_state_init(const ModelGeometry& g, int64_t max_cells, void* base, Q
+         pool->per_slot = per;
+         pool->n_slots = p.slots;
+         pool->page_size = s.page_size;
++        if (ring_cells == 0 && p.slots == pages && !use_shared) pool->tail_v = st.kv_hybrid ? 2 : 1;
+         std::vector<int64_t> init_fresh;
+         if (!pool->range.reserve(at) || !pool_map_only(*pool, g_kv_elastic_init, [] { return (strata::core::VmmChunk) 0; }, init_fresh)) {
+             std::fprintf(stderr, "strata: the elastic K/V could not reserve or map its pools\n");
+@@ -1785,10 +1808,20 @@ void qsa_state_zero(const QsaState& st, const ModelGeometry& g, void* stream) {
+     // faults in __amd_rocclr_fillBufferAligned; zero one mapped VMM chunk at a time.
+     const ElasticPool* ep = pool_get(st.kv_elastic);
+     if (ep != nullptr) {
++        auto* reset = ep->tail_v >= 0 ? active_tail_reset : nullptr;
++        if (ep->tail_v >= 0 && !reset) tail_epoch.fetch_add(1, std::memory_order_relaxed);
+         const uint64_t G = strata::core::vmm_granularity();
+-        for (int64_t c = 0; c < ep->range.chunks(); ++c)
+-            if (ep->range.mapped(c))
+-                cudaMemsetAsync(ep->range.base() + (uint64_t) c * G, 0, (size_t) G, cs);
++        for (int64_t c = 0; c < ep->range.chunks(); ++c) {
++            if (!ep->range.mapped(c)) continue;
++            auto* dst = ep->range.base() + (uint64_t)c * G;
++            if (!reset) {
++                cudaMemsetAsync(dst, 0, (size_t)G, cs);
++                continue;
++            }
++            reset->clear_chunk((uint64_t)(uintptr_t)dst, G, [&](uint64_t addr, uint64_t bytes) {
++                return cudaMemsetAsync((void*)(uintptr_t)addr, 0, (size_t)bytes, cs) == cudaSuccess;
++            });
++        }
+         if (ep->slot_mode) {
+             const size_t scale_rows = (size_t) st.n_slots * s.n_head_kv * s.page_size;
+             if (scale_rows > 0) {
+diff --git a/engine/src/core/verify.cpp b/engine/src/core/verify.cpp
+index ae596acb4b5..1fd3eddb379 100644
+--- a/engine/src/core/verify.cpp
++++ b/engine/src/core/verify.cpp
+@@ -5915,6 +5915,18 @@ void Verifier::invalidate_solo_graphs() {
+     solo_layer_ar_mask_ = 0;
+ }
+ 
++bool Verifier::tail_offsets(int64_t first, int64_t count, const uint64_t* offsets) {
++    if (!tail_capable() || first < 0 || count <= 0 || count > hits_.n_slots-first) return false;
++    auto* dst = slot_off_d_ + first;
++    const auto* src = offsets ? offsets : hits_.slot_off+first;
++    const auto bytes = (size_t)count*sizeof(uint64_t);
++    if (cudaMemcpy(dst, src, bytes, cudaMemcpyHostToDevice) != cudaSuccess ||
++        cudaStreamSynchronize(nullptr) != cudaSuccess) return false;
++    std::vector<uint64_t> check((size_t)count);
++    return cudaMemcpy(check.data(), dst, bytes, cudaMemcpyDeviceToHost) == cudaSuccess &&
++           std::equal(check.begin(), check.end(), src);
++}
++
+ // #871: is the zero-doorbell graph right for the next window?  Only while every expert of [lb_, le_) is in VRAM now
+ // (the host table is the one the device copy was uploaded from; a loan, a VRAM shrink or a swap in flight has
+ // marked some -1).  Not: the doorbell graph, which asks the pool for what the device does not hold.
+diff --git a/engine/src/kernels/cuda/elementwise.cu b/engine/src/kernels/cuda/elementwise.cu
+index 71b39793def..97a554790a7 100644
+--- a/engine/src/kernels/cuda/elementwise.cu
++++ b/engine/src/kernels/cuda/elementwise.cu
+@@ -410,7 +410,7 @@ __global__ void __launch_bounds__(NT) peer_plan_kernel(
+         }
+         const int grp_idx = tot & 0xffff;
+         const int ent_start = tot >> 16;
+-        grp_ptr[grp_idx] = (unsigned long long) (cache_base + (slot_off ? (size_t) slot_off[slot] : (size_t) slot * (size_t) blob));
++        grp_ptr[grp_idx] = ((unsigned long long) cache_base + (slot_off ? (size_t) slot_off[slot] : (size_t) slot * (size_t) blob));
+         grp_start[grp_idx] = ent_start;
+     }
+ 
+diff --git a/engine/src/kernels/cuda/shared_expert.cu b/engine/src/kernels/cuda/shared_expert.cu
+index 827dd1c9cb6..c198f3b0ab6 100644
+--- a/engine/src/kernels/cuda/shared_expert.cu
++++ b/engine/src/kernels/cuda/shared_expert.cu
+@@ -1676,7 +1676,7 @@ __global__ void __launch_bounds__(256, 1) router_shared_coop_r97_kernel(
+             if (active) {
+                 const int32_t slot = a.res_layer[eid_s];
+                 u.pl.s_grp_start[eid_s] = ent_start;
+-                ptr[tid] = (unsigned long long) (a.cache_base + (a.slot_off ? (size_t) a.slot_off[slot] : (size_t) slot * (size_t) a.blob));
++                ptr[tid] = ((unsigned long long) a.cache_base + (a.slot_off ? (size_t) a.slot_off[slot] : (size_t) slot * (size_t) a.blob));
+                 start[tid] = ent_start;
+             }
+             if (tid == 255) {
+diff --git a/engine/src/kernels/cuda/verify_kernels.cu b/engine/src/kernels/cuda/verify_kernels.cu
+index a94ed0846e5..dbe5096bf47 100644
+--- a/engine/src/kernels/cuda/verify_kernels.cu
++++ b/engine/src/kernels/cuda/verify_kernels.cu
+@@ -2974,7 +2974,7 @@ __global__ void __launch_bounds__(256) resident_plan_indexed_kernel(
+     int32_t* start2 = pl + ptr_off + 4 * capx;
+     if (c) {
+         const int slot = res[tid];
+-        ptr[g] = (unsigned long long)(cache_base + (slot_off ? (size_t)slot_off[slot] : (size_t)slot * (size_t)blob));
++        ptr[g] = ((unsigned long long) cache_base + (slot_off ? (size_t)slot_off[slot] : (size_t)slot * (size_t)blob));
+         start[g] = off;
+     }
+     if (tid == 0) {
+@@ -3083,7 +3083,7 @@ __global__ void __launch_bounds__(NT) resident_plan_kernel(const int32_t* __rest
+         }
+         const int grp_idx = tot & 0xffff;
+         const int ent_start = tot >> 16;
+-        ptr[grp_idx] = (unsigned long long) (cache_base + (slot_off ? (size_t) slot_off[slot] : (size_t) slot * (size_t) blob));
++        ptr[grp_idx] = ((unsigned long long) cache_base + (slot_off ? (size_t) slot_off[slot] : (size_t) slot * (size_t) blob));
+         start[grp_idx] = ent_start;
+     }
+     if (tid < n && (!AllowPartial || slot >= 0)) {
+@@ -3239,7 +3239,7 @@ __global__ void __launch_bounds__(32) route_and_plan_256x8_t1_kernel(
+     unsigned long long* ptr = (unsigned long long*) (pl + ptr_off);
+     int32_t* start2 = pl + ptr_off + 4 * capx;
+     if (lane < 8) {
+-        ptr[lane] = (unsigned long long) (cache_base + (slot_off ? (size_t) slot_off[slot] : (size_t) slot * (size_t) blob));
++        ptr[lane] = ((unsigned long long) cache_base + (slot_off ? (size_t) slot_off[slot] : (size_t) slot * (size_t) blob));
+         start[lane] = lane;
+         dst[lane] = lane;
+         tok[lane] = 0;
+@@ -3312,7 +3312,7 @@ __global__ void __launch_bounds__(128) route_and_plan_256x8_m4_kernel(
+     if (is_first) {
+         const int grp_idx = excl & 0xffff;
+         const int ent_start = excl >> 16;
+-        ptr[grp_idx] = (unsigned long long) (cache_base + (slot_off ? (size_t) slot_off[slot] : (size_t) slot * (size_t) blob));
++        ptr[grp_idx] = ((unsigned long long) cache_base + (slot_off ? (size_t) slot_off[slot] : (size_t) slot * (size_t) blob));
+         start[grp_idx] = ent_start;
+     }
+     if (lane < n) {
+@@ -3426,7 +3426,7 @@ __global__ void __launch_bounds__(256) route_and_plan_256x8_m8_kernel(
+             const int grp_idx = excl & 0xffff;
+             const int ent_start = excl >> 16;
+             s_grp_start[tid] = ent_start;
+-            ptr[grp_idx] = (unsigned long long) (cache_base + (slot_off ? (size_t) slot_off[slot] : (size_t) slot * (size_t) blob));
++            ptr[grp_idx] = ((unsigned long long) cache_base + (slot_off ? (size_t) slot_off[slot] : (size_t) slot * (size_t) blob));
+             start[grp_idx] = ent_start;
+         }
+         if (tid == 63) {
+@@ -3578,7 +3578,7 @@ __global__ void __launch_bounds__(512) route_and_plan_256x8_w64_kernel(
+         const int ent_start = s_bin_ent_base[my_bin] + rank_in_bin * my_cnt;
+         const int32_t slot = res[tid];
+         s_grp_start[tid] = ent_start;
+-        ptr[grp_idx] = (unsigned long long) (cache_base + (slot_off ? (size_t) slot_off[slot] : (size_t) slot * (size_t) blob));
++        ptr[grp_idx] = ((unsigned long long) cache_base + (slot_off ? (size_t) slot_off[slot] : (size_t) slot * (size_t) blob));
+         start[grp_idx] = ent_start;
+     }
+     __syncthreads();
+@@ -3730,7 +3730,7 @@ __global__ void __launch_bounds__(512) route_and_plan_256x8_w128_kernel(
+         const int ent_start = s_bin_ent_base[my_bin] + rank_in_bin * my_cnt;
+         const int32_t slot = res[tid];
+         s_grp_start[tid] = ent_start;
+-        ptr[grp_idx] = (unsigned long long) (cache_base + (slot_off ? (size_t) slot_off[slot] : (size_t) slot * (size_t) blob));
++        ptr[grp_idx] = ((unsigned long long) cache_base + (slot_off ? (size_t) slot_off[slot] : (size_t) slot * (size_t) blob));
+         start[grp_idx] = ent_start;
+     }
+     __syncthreads();
+@@ -3874,7 +3874,7 @@ __global__ void __launch_bounds__(512) route_and_plan_256x8_vsort_r97_kernel(
+         if (active) {
+             const int32_t slot = res[eid_s];
+             s_grp_start[eid_s] = ent_start;
+-            ptr[tid] = (unsigned long long) (cache_base + (slot_off ? (size_t) slot_off[slot] : (size_t) slot * (size_t) blob));
++            ptr[tid] = ((unsigned long long) cache_base + (slot_off ? (size_t) slot_off[slot] : (size_t) slot * (size_t) blob));
+             start[tid] = ent_start;
+         }
+         if (tid == 255) {
+@@ -3931,7 +3931,7 @@ __global__ void __launch_bounds__(32) resident_plan_warp_kernel(const int32_t* _
+     // Fast path for T == 1 (n == k): all k top experts of one token are strictly distinct!
+     if (n == k) {
+         if (lane < n) {
+-            ptr[lane] = (unsigned long long) (cache_base + (slot_off ? (size_t) slot_off[slot] : (size_t) slot * (size_t) blob));
++            ptr[lane] = ((unsigned long long) cache_base + (slot_off ? (size_t) slot_off[slot] : (size_t) slot * (size_t) blob));
+             start[lane] = lane;
+             dst[lane] = lane;
+             tok[lane] = 0;
+@@ -3966,7 +3966,7 @@ __global__ void __launch_bounds__(32) resident_plan_warp_kernel(const int32_t* _
+     if (is_first) {
+         const int grp_idx = excl & 0xffff;
+         const int ent_start = excl >> 16;
+-        ptr[grp_idx] = (unsigned long long) (cache_base + (slot_off ? (size_t) slot_off[slot] : (size_t) slot * (size_t) blob));
++        ptr[grp_idx] = ((unsigned long long) cache_base + (slot_off ? (size_t) slot_off[slot] : (size_t) slot * (size_t) blob));
+         start[grp_idx] = ent_start;
+     }
+     if (lane < n) {
+@@ -4238,7 +4238,7 @@ __global__ void __launch_bounds__(256) router_gemv_and_plan_256x8_kernel(
+                 return;
+             }
+             if (lane < 8) {
+-                ptr[lane] = (unsigned long long) (cache_base + (slot_off ? (size_t) slot_off[slot] : (size_t) slot * (size_t) blob));
++                ptr[lane] = ((unsigned long long) cache_base + (slot_off ? (size_t) slot_off[slot] : (size_t) slot * (size_t) blob));
+                 start[lane] = lane;
+                 dst[lane] = lane;
+                 tok[lane] = 0;
+@@ -4315,7 +4315,7 @@ __global__ void __launch_bounds__(256) router_gemv_and_plan_256x8_kernel(
+                     const int grp_idx = excl & 0xffff;
+                     const int ent_start = excl >> 16;
+                     smem.plan.s_grp_start[t] = ent_start;
+-                    ptr[grp_idx] = (unsigned long long) (cache_base + (slot_off ? (size_t) slot_off[slot] : (size_t) slot * (size_t) blob));
++                    ptr[grp_idx] = ((unsigned long long) cache_base + (slot_off ? (size_t) slot_off[slot] : (size_t) slot * (size_t) blob));
+                     start[grp_idx] = ent_start;
+                 }
+                 if (t == 63) {
+@@ -4417,7 +4417,7 @@ __global__ void __launch_bounds__(NT) resident_hits_plan_kernel(const int32_t* _
+         }
+         const int grp_idx = tot & 0xffff;
+         const int ent_start = tot >> 16;
+-        ptr[grp_idx] = (unsigned long long) (cache_base + (slot_off ? (size_t) slot_off[slot] : (size_t) slot * (size_t) blob));
++        ptr[grp_idx] = ((unsigned long long) cache_base + (slot_off ? (size_t) slot_off[slot] : (size_t) slot * (size_t) blob));
+         start[grp_idx] = ent_start;
+     }
+     if (hit) {
+@@ -4539,7 +4539,7 @@ __global__ void resident_plan_par_kernel(const int32_t* __restrict__ ids, int n,
+             if (s_first[j] == j) { ++group; gstart += s_size[j]; }
+         if (i == first) {
+             const int32_t slot = res[e];
+-            ptr[group] = (unsigned long long) (cache_base + (slot_off ? (size_t) slot_off[slot] : (size_t) slot * (size_t) blob));
++            ptr[group] = ((unsigned long long) cache_base + (slot_off ? (size_t) slot_off[slot] : (size_t) slot * (size_t) blob));
+             start[group] = gstart;
+         }
+         dst[gstart + rank] = i;
+@@ -4707,7 +4707,7 @@ __global__ void __launch_bounds__(NT) resident_plan_pcie_kernel(
+             }
+             const int grp_idx = tot & 0xffff;
+             const int ent_start = tot >> 16;
+-            ptr[grp_idx] = (unsigned long long) (cache_base + (slot_off ? (size_t) slot_off[slot] : (size_t) slot * (size_t) blob));
++            ptr[grp_idx] = ((unsigned long long) cache_base + (slot_off ? (size_t) slot_off[slot] : (size_t) slot * (size_t) blob));
+             start[grp_idx] = ent_start;
+         } else {
+             int tot = s_miss_excl[tid];
+diff --git a/engine/src/program/generate.cpp b/engine/src/program/generate.cpp
+index 0fa6b11b838..19dbcc33cdc 100644
+--- a/engine/src/program/generate.cpp
++++ b/engine/src/program/generate.cpp
+@@ -97,6 +97,7 @@
+ #include "strata/core/halo_q4.hpp"
+ #include "strata/core/kqp_amd.hpp"
+ #include "strata/core/kv_grow_rules.hpp"
++#include "strata/core/kv_tail.hpp"
+ #include "strata/core/slot_gdn_vmm.hpp"
+ #include "strata/core/slot_kv_vmm.hpp"
+ #include "strata/core/co_read.hpp"
+@@ -15228,6 +15229,16 @@ int main(int argc, char** argv) {
+         std::vector<strata::core::VmmChunk> spare;   // out of the cache, not (yet) in the K/V
+         int64_t grows = 0, trims = 0, fresh = 0, evicted = 0, refilled = 0;
+     } kvg;
++#if defined(STRATA_USE_HIP) && !defined(_WIN32)
++    strata::core::TailPlan idle_tail;
++    uint64_t idle_epoch = 0;
++    const bool tail_enabled = [] {
++        const auto* v = std::getenv("STRATA_KV_TAIL_EXPERTS");
++        return v && std::strcmp(v,"1")==0 && !std::getenv("STRATA_Q4_ELASTIC_KEEP");
++    }();
++#else
++    constexpr bool tail_enabled = false;
++#endif
+     // Pools made elastic at session init map only their first cells, so they grow whenever the session is elastic: a
+     // cache that cannot give slots (no VMM range, residency table or expert source, or a top at or under the floor)
+     // only means the K/V grows from new VRAM (kv_grow_rules.hpp).  Before, such a start left the pools at their first
+@@ -15457,6 +15468,13 @@ int main(int argc, char** argv) {
+         if (strata::core::qsa_kv_host_lazy() &&
+             !strata::core::qsa_kv_host_ensure(std::min<int64_t>(o.max_context, cells)))
+             return false;
++#if defined(STRATA_USE_HIP) && !defined(_WIN32)
++        // The map was already revoked at decode exit. Drop reusable data before
++        // even an in-capacity prompt, restore or speculative write reaches it.
++        if (!idle_tail.moves.empty() && (cells > kvg.cells || (uint64_t)cells > idle_tail.safe_cells)) {
++            idle_tail = {};
++        }
++#endif
+         if (!kvg.on || cells <= kvg.cells) return true;
+         const int64_t target = strata::core::kv_grow_target(cells, kvg.step, o.max_context);
+         const int64_t need = strata::core::qsa_kv_elastic_need(target);
+@@ -15488,19 +15506,17 @@ int main(int argc, char** argv) {
+                 return u * 1048576.0f - (float) rank[(size_t) i];
+             };
+             const auto& lay = strata::kernels::cpu::expert_layout();
+-#if defined(STRATA_HAVE_Q4S)
++            // Spend headroom first only for Q4S or the opt-in HIP tail path.
+             int64_t need_from_cache = need;
+-            if (lay.sk) {
++            bool use_free_vram = tail_enabled && native_pack && use_df2;
++#if defined(STRATA_HAVE_Q4S)
++            use_free_vram = use_free_vram || lay.sk;
++#endif
++            if (use_free_vram) {
+                 size_t free_b = 0, total_b = 0;
+-                if (cudaMemGetInfo(&free_b, &total_b) == cudaSuccess) {
+-                    const uint64_t keep_b = std::max<uint64_t>((uint64_t) std::max<int64_t>(0, o.vram_reserve_mib), 960ULL) * 1048576ULL + G;
+-                    if (free_b > keep_b) {
+-                        const int64_t fresh_avail = (int64_t) ((free_b - keep_b) / G);
+-                        need_from_cache = std::max<int64_t>(0, need - fresh_avail);
+-                    }
+-                }
++                if (cudaMemGetInfo(&free_b, &total_b) == cudaSuccess)
++                    need_from_cache = strata::core::kv_grow_cache_need(need, free_b, G, o.vram_reserve_mib);
+             }
+-#endif
+             auto freeable = [&]() -> int64_t {   // mapped chunks wholly inside [lo, top): a chunk a live slot shares stays
+                 const int64_t c0 = (int64_t) ((xcache.slot_offset(kvg.lo) + G - 1) / G);
+                 const int64_t c1 = (int64_t) (xcache.slot_offset(kvg.top) / G);
+@@ -15508,11 +15524,7 @@ int main(int argc, char** argv) {
+                 for (int64_t c = c0; c < c1; ++c) k += r.mapped(c) ? 1 : 0;
+                 return k;
+             };
+-#if defined(STRATA_HAVE_Q4S)
+             while ((int64_t) kvg.spare.size() + freeable() < need_from_cache && kvg.lo > kvg.floor) {
+-#else
+-            while ((int64_t) kvg.spare.size() + freeable() < need && kvg.lo > kvg.floor) {
+-#endif
+                 if (owner.empty()) {
+                     owner.assign((size_t) xcache.slots(), -1);
+                     for (size_t i = 0; i < host_res.size(); ++i)
+@@ -15597,7 +15609,7 @@ int main(int argc, char** argv) {
+         }
+         int64_t fresh = 0;
+         auto grow_take = [&]() -> strata::core::VmmChunk {
+-            if (kvg.spare.empty()) { ++fresh; return 0; }   // the cache is at its floor: new memory
++            if (kvg.spare.empty()) { ++fresh; return 0; }   // remaining chunks come from new memory
+             const strata::core::VmmChunk h = kvg.spare.back();
+             kvg.spare.pop_back();
+             return h;
+@@ -15616,11 +15628,7 @@ int main(int argc, char** argv) {
+                      (long long) kvg.cells, (double) strata::core::qsa_kv_elastic_mapped_bytes() / 1073741824.0,
+                      (long long) gave, (long long) moved, (long long) (kvg.lo + (xcache.slots() - kvg.top)),
+                      (long long) xcache.slots(),
+-#if defined(STRATA_HAVE_Q4S)
+-                     fresh > 0 ? (!strata::kernels::cpu::expert_layout().sk || kvg.lo <= kvg.floor ? " - and new VRAM, the cache being at its floor" : " - from free VRAM") : "");
+-#else
+-                     fresh > 0 ? " - and new VRAM, the cache being at its floor" : "");
+-#endif
++                     fresh > 0 ? (kvg.lo <= kvg.floor ? " - and new VRAM, the cache being at its floor" : " - from free VRAM") : "");
+         if (!ok)
+             std::fprintf(stderr, "strata: the K/V could not grow to %lld cells (%s)\n", (long long) target,
+                          cudaGetErrorString(cudaGetLastError()));
+@@ -29017,10 +29025,36 @@ int main(int argc, char** argv) {
+                     }
+                 }
+             }
++            auto zero_main_session = [&]() -> bool {
++#if defined(STRATA_USE_HIP) && !defined(_WIN32)
++                const auto* flag = std::getenv("STRATA_KV_TAIL_PRESERVE");
++                strata::core::TailReset reset;
++                const bool candidate = tail_enabled && flag && std::strcmp(flag, "1") == 0 &&
++                    !idle_tail.moves.empty() && idle_epoch == strata::core::qsa_tail_epoch() &&
++                    kvg.on && kvg.from_cache && !kvg.slot_borrow && stages.empty() && !multi_gpu &&
++                    !any_shared_kv() && !slot_kv_elastic && !slot_gdn_elastic && !batch_direct_slot &&
++                    admit_slot < 0 && co_set.empty() && bslot_ss.empty() && !use_mtp && use_df2;
++                if (candidate) {
++                    const auto need = std::max<int64_t>(n, kv_hold_on ? conversations.longest_tokens() : 0);
++                    if (need >= 0 && reset.prepare(idle_tail, strata::core::qsa_tail_spans(),
++                                                 strata::core::vmm_granularity(), (uint64_t)need+256)) {
++                        {
++                            strata::core::TailResetScope scope(&reset);
++                            strata::core::session_zero(active_ss(0), g, nullptr, main_cs);
++                        }
++                        if (cudaStreamSynchronize(main_stream) != cudaSuccess || reset.failed) return false;
++                        if (reset.skipped == reset.expected && idle_epoch == strata::core::qsa_tail_epoch())
++                            return true;
++                        idle_tail = {};
++                    }
++                }
++#endif
++                strata::core::session_zero(active_ss(0), g, nullptr, main_cs);
++                return cudaStreamSynchronize(main_stream) == cudaSuccess;
++            };
+             int64_t reread_to = -1;   // STRATA_CKPT_REREAD only: read [0, reread_to) again instead of restoring
+             if (resume == 0) {
+-                strata::core::session_zero(active_ss(0), g, nullptr, main_cs);
+-                cudaStreamSynchronize(main_stream);
++                if (!zero_main_session()) return 1;
+                 for (size_t i = 0; i < stages.size(); ++i) {
+                     const strata::core::OnDevice on(stages[i]->dev);
+                     strata::core::session_zero(active_ss(i + 1), g, nullptr, (void*) stages[i]->stream);
+@@ -29048,8 +29082,7 @@ int main(int argc, char** argv) {
+                     // that saved it read them in, when that request started at 0.  With the VRAM expert set fixed
+                     // (--adapt-swaps 0) the answer must match the restored one token for token; anything the
+                     // checkpoint missed shows up as a difference.
+-                    strata::core::session_zero(active_ss(0), g, nullptr, main_cs);
+-                    cudaStreamSynchronize(main_stream);
++                    if (!zero_main_session()) return 1;
+                     for (size_t i = 0; i < stages.size(); ++i) {
+                         const strata::core::OnDevice on(stages[i]->dev);
+                         strata::core::session_zero(active_ss(i + 1), g, nullptr, (void*) stages[i]->stream);
+@@ -33980,6 +34013,114 @@ int main(int argc, char** argv) {
+                     dm.set_chain_rule(mtp.chain_rule_);
+                 }
+             }
++            // No loan is visible to prefill, snapshot restore, or cache management.
++            // Idle copies survive short requests only until a writer can reach them.
++#if defined(STRATA_USE_HIP) && !defined(_WIN32)
++            bool tail_live = false;
++            std::vector<uint64_t> tail_table;
++            auto tail_revoke = [&]() -> bool {
++                if (!tail_live) return true;
++                if (cudaDeviceSynchronize() != cudaSuccess) return false;
++                for (auto& m : idle_tail.moves) host_res[m.id] = strata::core::kNotResident;
++                drive.d.cache_slot_off = xcache.slot_offsets();
++                if (res_put(d_res) != cudaSuccess ||
++                    !ver.tail_offsets(kvg.lo, kvg.top-kvg.lo, nullptr)) return false;
++                tail_live = false;
++                return true;
++            };
++            const auto revoke_at_exit = strata::program::kv_stream_telemetry::make_scope_exit([&] {
++                if (!tail_revoke()) std::abort();  // do not run another request with stale pointers
++            });
++            auto tail_open = [&]() -> bool {
++                if (!tail_enabled || !kvg.on || !kvg.from_cache || kvg.lo >= kvg.top ||
++                    pl_ran || cancelled || max_new < 1 || !native_pack || !ver.tail_capable() ||
++                    !stages.empty() || multi_gpu || any_shared_kv() || slot_kv_elastic ||
++                    slot_gdn_elastic || kvg.slot_borrow || batch_direct_slot || admit_slot >= 0 ||
++                    !co_set.empty() || !bslot_ss.empty() || use_mtp || !use_df2 ||
++                    !drive.d.usage.empty() || drive.d.fetch_admit || !pending.empty() ||
++                    !d_res || !srcp || !xcache.slot_offsets() || !drive.d.cache_base ||
++                    xcache.slots() != (int64_t)host_res.size()) return true;
++                const auto& lay = strata::kernels::cpu::expert_layout();
++#if defined(STRATA_HAVE_Q4S)
++                if (lay.sk) return true;
++#endif
++                // Include every possible decode row, the bonus, and draft lookahead.
++                if (max_new > kvg.cells || n > kvg.cells-max_new) return true;
++                int64_t keep = std::max<int64_t>(n + max_new, p) + 256;
++                if (kv_hold_on) keep = std::max<int64_t>(keep, conversations.longest_tokens()+256);
++                if (keep >= kvg.cells || kvg.lo < 0 || kvg.top > xcache.slots()) return true;
++                const size_t count = (size_t)(kvg.top-kvg.lo);
++                std::vector<strata::core::TailBlob> missing;
++                std::vector<bool> used(host_res.size());
++                for (size_t j=0; j<host_res.size(); ++j) {
++                    const auto slot = host_res[j];
++                    if (slot == strata::core::kNotResident) {
++                        missing.push_back({j, (uint64_t)lay.blob_bytes((int64_t)j/g.n_expert)});
++                    } else {
++                        if (slot < 0 || (size_t)slot >= used.size() || used[slot] ||
++                            (slot >= kvg.lo && slot < kvg.top)) return true;
++                        used[slot] = true;
++                    }
++                }
++                if (missing.size() != count) return true;
++                if (!keep_sync() || cudaDeviceSynchronize() != cudaSuccess) return false;
++                const auto spans = strata::core::qsa_tail_spans();
++                auto plan = strata::core::plan_tail(spans, missing, keep, strata::core::vmm_granularity(),
++                                                    std::max<uint64_t>(4096, xcache.slot_guard()));
++                if (plan.moves.empty()) return true;
++                const auto epoch = strata::core::qsa_tail_epoch();
++                if (strata::core::stale_tail(idle_epoch, epoch)) idle_tail = {};
++                idle_epoch = epoch;
++                auto cached = std::move(idle_tail);
++                idle_tail = {};
++                // Only reuse a copy with identical owner, range and uninterrupted lifetime.
++                tail_table.assign(xcache.slot_offsets(), xcache.slot_offsets()+xcache.slots());
++                for (size_t j=0; j<count; ++j) {
++                    const auto& m = plan.moves[j];
++                    // Unsigned delta, including when the K/V pool is below the arena.
++                    // Both HIP and host reconstruct the address with integer addition.
++                    tail_table[(size_t)kvg.lo+j] = m.address - (uint64_t)(uintptr_t)drive.d.cache_base;
++                    if (j < cached.moves.size() && cached.moves[j].address == m.address &&
++                        cached.moves[j].bytes == m.bytes && cached.moves[j].id == m.id) continue;
++                    const int64_t l = (int64_t)m.id/g.n_expert, e = (int64_t)m.id%g.n_expert;
++                    auto* dst = (uint8_t*)(uintptr_t)m.address;
++                    strata::core::BlobPart parts[4];
++                    const int np = srcp->blob_parts(l,e,parts);
++                    if (np > 0) {
++                        if (np > 4) return false;
++                        std::sort(parts, parts+np, [](auto a,auto b){ return a.at < b.at; });
++                        uint64_t end = 0;
++                        for (int k=0; k<np; ++k) {
++                            const auto& b = parts[k];
++                            if (!b.p || b.at != end || b.n > m.bytes-end) return false;
++                            if (cudaMemcpyAsync(dst+b.at,b.p,b.n,cudaMemcpyHostToDevice,nullptr) != cudaSuccess) return false;
++                            end += b.n;
++                        }
++                        if (end != m.bytes) return false;
++                    } else {
++                        // This path may be backed by scratch staging. Finish before reusing it.
++                        const auto* b = srcp->blob_stable(l,e);
++                        if (!b || cudaMemcpy(dst,b,m.bytes,cudaMemcpyHostToDevice) != cudaSuccess ||
++                            cudaStreamSynchronize(nullptr) != cudaSuccess) return false;
++                    }
++                }
++                if (cudaStreamSynchronize(nullptr) != cudaSuccess ||
++                    !ver.tail_offsets(kvg.lo,count,tail_table.data()+kvg.lo)) return false;
++                drive.d.cache_slot_off = tail_table.data();
++                idle_tail = std::move(plan);
++                tail_live = true;
++                for (size_t j=0; j<count; ++j) host_res[idle_tail.moves[j].id] = (int32_t)(kvg.lo+j);
++                std::vector<int32_t> seen(host_res.size());
++                if (res_put(d_res) != cudaSuccess ||
++                    cudaMemcpy(seen.data(),d_res,seen.size()*sizeof(int32_t),cudaMemcpyDeviceToHost) != cudaSuccess ||
++                    seen != host_res || !ver.ar_live()) return false;
++                return true;
++            };
++            if (!tail_open()) {
++                std::fprintf(stderr, "strata: could not activate the K/V tail expert slots\n");
++                return 1;
++            }
++#endif
+             while (!pl_ran && !cancelled && produced_n < cap_now()) {
+                 int T = 1;
+                 policy.set_context(p);
+@@ -34656,6 +34797,12 @@ int main(int argc, char** argv) {
+                     }
+                 }
+                 // the elastic K/V or lazy host copy: the window's cells and the drafter's beyond them
++#if defined(STRATA_USE_HIP) && !defined(_WIN32)
++                if (!idle_tail.moves.empty() && (uint64_t)(p+T+64) > idle_tail.safe_cells) {
++                    if (!tail_revoke()) return 1;
++                    idle_tail = {};
++                }
++#endif
+                 if (((kvg.on && p + T + 64 > kvg.cells) ||
+                      (strata::core::qsa_kv_host_lazy() && p + T + 64 > strata::core::qsa_kv_host_pinned_cells())) &&
+                     !kvg_ensure(p + T + 64, adapt_quiesce)) {
+@@ -35203,6 +35350,9 @@ int main(int argc, char** argv) {
+             // (a --batch admission is a GEN of one token whose hold may be that one token: the slot must not start then)
+             if (hold_on && std::strcmp(finish, "length") == 0 && produced_n >= req_hold_n && (produced_n < max_new || admit_slot >= 0)) finish = "hold";
+             if (!keep_sync()) { std::printf("ERR %s\n", err.c_str()); return 1; }
++#if defined(STRATA_USE_HIP) && !defined(_WIN32)
++            if (!tail_revoke()) return 1;
++#endif
+             if (use_df2 && r97_tdump.active()) r97_tdump.end_request();
+             const double decode_ms = std::chrono::duration<double, std::milli>(Clock::now() - d0).count();
+             dc_last_end = Clock::now();   // the busy run goes on when the next request starts within CostLearner::kIdleS of this
+diff --git a/engine/tests/core/kv_grow_rules_test.cpp b/engine/tests/core/kv_grow_rules_test.cpp
+index 631e3bebc6c..9316eaa3d7a 100644
+--- a/engine/tests/core/kv_grow_rules_test.cpp
++++ b/engine/tests/core/kv_grow_rules_test.cpp
+@@ -45,6 +45,19 @@ int main() {
+     }
+     for (int64_t c = 1; c <= 100000; c += 991) CHECK(kv_grow_target(c, 8192, 100000) >= c);
+ 
++    // Free VRAM first: below the floor, no reading, partial chunk, full fit and larger reserve.
++    constexpr uint64_t mib = 1ULL << 20;
++    CHECK(kv_grow_cache_need(5, 0, 2 * mib, 512) == 5);
++    CHECK(kv_grow_cache_need(5, 959 * mib, 2 * mib, 512) == 5);
++    CHECK(kv_grow_cache_need(5, 964 * mib - 1, 2 * mib, 512) == 5);
++    CHECK(kv_grow_cache_need(5, 964 * mib, 2 * mib, 512) == 4);
++    CHECK(kv_grow_cache_need(5, 972 * mib, 2 * mib, 512) == 0);
++    CHECK(kv_grow_cache_need(5, 8198 * mib, 2 * mib, 8192) == 3);
++    CHECK(kv_grow_cache_need(5, 8198 * mib, 0, 512) == 5);
++    CHECK(kv_grow_cache_need(5, 8198 * mib, 2 * mib, std::numeric_limits<int64_t>::max()) == 5);
++    CHECK(kv_grow_cache_need(0, 8198 * mib, 2 * mib, 0) == 0);
++    CHECK(kv_grow_cache_need(5, 16384 * mib, 2 * mib, -1) == 0);
++
+     // kv_ensure_pick_cold_victim: skip smaller-layer cold.back() corks on heterogeneous packs instead of HoL blocking
+     {
+         std::vector<KvColdCandidate> cold = {
+diff --git a/engine/tests/core/kv_tail_test.cpp b/engine/tests/core/kv_tail_test.cpp
+new file mode 100644
+index 00000000000..92e7ad4901c
+--- /dev/null
++++ b/engine/tests/core/kv_tail_test.cpp
+@@ -0,0 +1,111 @@
++#include "strata/core/kv_tail.hpp"
++#ifdef NDEBUG
++#undef NDEBUG
++#endif
++#include <cassert>
++#include <random>
++#include <set>
++using namespace strata::core;
++constexpr uint64_t M = 1u << 20;
++void validate(const std::vector<TailSpan>& spans, const std::vector<TailBlob>& blobs, uint64_t g,
++              uint64_t guard, uint64_t keep, const TailPlan& plan) {
++    if (plan.moves.empty()) { assert(!plan.safe_cells && !plan.bytes); return; }
++    assert(plan.moves.size()==blobs.size() && plan.safe_cells >= keep);
++    std::set<size_t> seen;
++    std::vector<std::pair<uint64_t,uint64_t>> placed;
++    for (auto m:plan.moves) {
++        assert(seen.insert(m.id).second && m.address%tail_align==0);
++        const auto room = (m.bytes+guard+tail_align-1)/tail_align*tail_align;
++        assert(std::count_if(blobs.begin(),blobs.end(),[&](auto b){return b.id==m.id && b.bytes==m.bytes;})==1);
++        assert(std::count_if(spans.begin(),spans.end(),[&](auto a){
++            uint64_t protect = ((plan.safe_cells+a.cells-1)/a.cells*a.per_page+g-1)/g*g;
++            return a.base+protect<=m.address && m.address+room<=a.base+a.mapped;})==1);
++        placed.emplace_back(m.address,m.address+room);
++        for (auto base:{M, uint64_t(1)<<48}) {
++            uint64_t off=m.address-base;
++            assert(base+off==m.address);
++        }
++    }
++    std::sort(placed.begin(),placed.end());
++    for (size_t j=1;j<placed.size();++j) assert(placed[j-1].second<=placed[j].first);
++}
++void reset_test() {
++    // Unequal arrays, a payload straddling a chunk, untouched adjacent pools,
++    // a gap and trailing padding. No writes may cross a chunk.
++    std::vector<TailSpan> ps{{16*M,8*M,1024,4},{32*M,8*M,4096,8}};
++    const uint64_t g=2*M;
++    TailPlan p{{{3, M+77, 36*M}, {4, M+1, 21*M+tail_align}, {7, 100, 23*M}}, 8192,0};
++    TailReset reset;
++    assert(reset.prepare(p,ps,g,8192));
++    assert(!active_tail_reset);
++    {
++        TailResetScope scope(&reset);
++        assert(active_tail_reset==&reset);
++        for (auto addr=16*M;addr<42*M;addr+=g) {
++            std::vector<uint8_t> region(g,7);
++            reset.clear_chunk(addr,g,[&](auto lo,auto n){
++                assert(n>0 && lo>=addr && lo+n<=addr+g);
++                std::fill_n(region.begin()+(lo-addr),n,0);
++                return true;
++            });
++            for (size_t j=0;j<g;++j) {
++                bool weight=false;
++                for (auto m:p.moves) weight |= addr+j>=m.address && addr+j<m.address+m.bytes;
++                assert(region[j]==(weight?7:0));
++            }
++        }
++        assert(!reset.failed && reset.skipped==reset.expected && reset.expected==2*M+178);
++        reset.clear_chunk(16*M,g,[](auto,auto){return false;});
++        assert(reset.failed);
++    }
++    assert(!active_tail_reset);
++    assert(!reset.prepare(p,ps,g,8193) && reset.ranges.empty());
++    assert(!reset.prepare(p,ps,0,1));
++    for (uint64_t address : {16*M,20*M+1,22*M,24*M,28*M,UINT64_MAX-tail_align+1}) {
++        auto q=p;
++        q.moves[2].address=address;
++        q.moves[2].bytes=M;
++        assert(!reset.prepare(q,ps,g,4));
++    }
++    ps[0].mapped=6*M;
++    assert(!reset.prepare(p,ps,g,1));
++}
++int main() {
++    reset_test();
++    assert(!stale_tail(42,42) && stale_tail(42,43));
++    // Two blob sizes from a 256K mixed-quant layout. No model or device needed.
++    std::vector<TailBlob> req;
++    for (size_t i = 0; i < 401; ++i) req.push_back({i, i < 316 ? 2301952ULL : 2580480ULL});
++    std::vector<TailSpan> pools;
++    for(size_t i=0;i<20;++i) pools.push_back({(i+1)*512*M,128*M,2048,4});
++    auto r=plan_tail(pools,req,98304,2*M,4096);
++    validate(pools,req,2*M,4096,98304,r);
++    assert(r.moves.size()==401 && r.safe_cells>=163840 && r.bytes==923*M+M/2);
++    assert(plan_tail(pools,req,167936,2*M,4096).moves.empty());
++    assert(plan_tail(pools,req,262144,2*M,4096).moves.empty());
++    assert(plan_tail(pools,req,0,0,4096).moves.empty());
++    assert(plan_tail(pools,req,0,2*M,UINT64_MAX).moves.empty());
++    pools[1]=pools[0]; assert(plan_tail(pools,req,1,2*M,4096).moves.empty());
++    std::mt19937 rnd(411);
++    size_t success=0;
++    for(int round=0;round<5000;++round) {
++        uint64_t g=4096ull << (rnd()%12);
++        uint64_t guard=rnd()%8193, keep=rnd()%65536;
++        req.clear();pools.clear();
++        size_t n=rnd()%64+1, k=rnd()%20+1;
++        for(size_t i=0;i<k;++i){
++            uint64_t cells = 1ull<<(rnd()%6);
++            pools.push_back({(i+1)*1024*M, (1+rnd()%80)*g, cells*(64+(rnd()%25)*64), cells});
++        }
++        for(size_t i=0;i<n;++i) req.push_back({i,1+rnd()%(5*M)});
++        auto plan=plan_tail(pools,req,keep,g,guard);
++        validate(pools,req,g,guard,keep,plan);
++        TailReset mask;
++        if (!plan.moves.empty() && plan.safe_cells) {
++            assert(mask.prepare(plan,pools,g,keep));
++            assert(!mask.prepare(plan,pools,g,plan.safe_cells+1));
++        }
++        success+=!plan.moves.empty();
++    }
++    assert(success>0 && success<5000);
++}

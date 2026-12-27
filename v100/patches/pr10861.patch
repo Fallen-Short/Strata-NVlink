@@ -1,0 +1,3953 @@
+diff --git a/docs/AMD_HIP.md b/docs/AMD_HIP.md
+index 070d6e92895..6d9b38d3be0 100644
+--- a/docs/AMD_HIP.md
++++ b/docs/AMD_HIP.md
+@@ -220,7 +220,7 @@ the card's name, its architecture and the build's list.
+   codegen over that many `ld.lld` partitions. It is off by default, Clang-only, and adds `-flto -fuse-ld=lld` to the
+   HIP flags. Measured on an RX 9060 XT at `gfx1200` only: `native_mmvq.cu` 7.2 -> 4.1 minutes, `iq_kernels.cu`
+   5.4 -> 3.2 minutes (#9971). Runtime performance with it is not measured yet.
+-- Do not enable both GPU backends in one build.
++- Do not enable both GPU backends in one build; the one opt-in source-build exception is the hybrid build below.
+ - Linux engine packages: `VARIANT=rx6000 tools/packaging/build_hip_linux.sh`.
+ - **A hand-built engine has no tuning table.** The packaged engines carry `tuning/<arch>-hipblaslt-<version>.txt` beside the binary
+   ([Ready-made packages](#ready-made-packages) lists which); a build made with plain `cmake` and started
+@@ -230,6 +230,30 @@ the card's name, its architecture and the build's list.
+   `tuning/` folder next to the `strata` binary. The start log then has the line `prefill gemm: hipBLASLt tuning enabled (N rows,
+   gfx1151, version 100401)`; without it, no table was taken.
+ 
++## CUDA and AMD cards in one process (opt-in hybrid build)
++
++`STRATA_HYBRID=ON` compiles the shared kernels for CUDA and for HIP and dispatches every call by the device it
++belongs to, so one engine process uses NVIDIA and AMD cards together.  It is opt-in and a source build: no
++ready-made package ships with it.
++
++```sh
++cmake -S engine -B build-hybrid \
++  -DCMAKE_BUILD_TYPE=Release \
++  -DSTRATA_ENABLE_CUDA=ON -DSTRATA_HYBRID=ON \
++  -DCMAKE_HIP_ARCHITECTURES=gfx1100
++cmake --build build-hybrid --target strata -j2
++```
++
++Requirements: Linux x86-64, the CUDA setup plus the ROCm development files (hip, hipBLAS, rocBLAS; hipBLASLt
++optional, as in the HIP build).  `STRATA_ENABLE_HIP` stays off - the hybrid machinery adds the HIP devices
++itself - and `CMAKE_HIP_ARCHITECTURES` is required.  gfx906 is refused (its wave64 backend stays separate); the
++accepted architectures are the HIP backend's wave32 list above.  The AMD devices keep one numbering with the CUDA
++ones: NVIDIA cards first (`0..n-1`), AMD cards after them (`n..n+m-1`, at most 8); `--gpu` and the config use the
++combined numbers.  `strata --hip-probe` prints a short check that both halves of the binary are alive and names
++the AMD cards and their architectures.  An attached AMD card can hold the expert cache as the helper GPU of
++[MULTI_GPU.md](MULTI_GPU.md); a HIP primary on gfx1200 / gfx1201 takes the same prompt defaults as the pure-HIP
++builds.
++
+ Run the registered checks with:
+ 
+ ```sh
+diff --git a/docs/MULTI_GPU.md b/docs/MULTI_GPU.md
+index 5387778c0d8..e84b3789974 100644
+--- a/docs/MULTI_GPU.md
++++ b/docs/MULTI_GPU.md
+@@ -89,7 +89,8 @@ estimated 2 GB of its own buffers.
+   prompt buffers. If you name it with `--gpus`, setup states the risk and asks (`--yes` goes ahead).
+ - Intel GPUs in a split, and a mix of NVIDIA and AMD cards. An engine drives one make of card. The app, `strata launch` and setup
+   offer only the cards the engine can drive, and say so when the other make has the bigger card. AMD cards share a model among
+-  themselves: `./setup.sh --backend hip --gpus 1,0` ([AMD_HIP.md](AMD_HIP.md)).
++  themselves: `./setup.sh --backend hip --gpus 1,0` ([AMD_HIP.md](AMD_HIP.md)). The exception is the opt-in hybrid source build:
++  it runs an NVIDIA primary and AMD cards - as expert-cache helpers - in one engine process, see [AMD_HIP.md](AMD_HIP.md).
+   A prompt read on one card and an answer made on another, with the session handed over in RAM, is a different opt-in: [SPLIT_SERVE.md](SPLIT_SERVE.md).
+ 
+ ## How the split works
+diff --git a/engine/CMakeLists.txt b/engine/CMakeLists.txt
+index 12fa148f314..343a2db1d4a 100644
+--- a/engine/CMakeLists.txt
++++ b/engine/CMakeLists.txt
+@@ -169,10 +169,25 @@ if(STRATA_Q6K_EXPERTS)
+ endif()
+ # Opt-in target-specific optimizations (default OFF: upstream default builds stay bit-identical).
+ option(STRATA_CPU_OPT_ZNVER3 "Opt-in AMD Zen 3 (Ryzen 5000) tuning for AVX2 CPU kernels (znver3 scheduling, BMI2, FMA)" OFF)
+-if(STRATA_ENABLE_CUDA AND STRATA_ENABLE_HIP AND NOT STRATA_HIP_GFX906)
++option(STRATA_HYBRID "Compile the shared kernels for CUDA and HIP and dispatch by device" OFF)
++if(STRATA_ENABLE_CUDA AND STRATA_ENABLE_HIP AND NOT STRATA_HIP_GFX906 AND NOT STRATA_HYBRID)
+   message(FATAL_ERROR "STRATA_ENABLE_CUDA and STRATA_ENABLE_HIP are separate backends; enable only one")
+ endif()
+-if(STRATA_ENABLE_HIP)
++if(STRATA_HYBRID AND NOT STRATA_ENABLE_CUDA)
++  message(FATAL_ERROR "STRATA_HYBRID keeps the CUDA host path and adds a HIP device path")
++endif()
++if(STRATA_HYBRID)
++  if(NOT CMAKE_SYSTEM_NAME STREQUAL "Linux" OR NOT CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|amd64|AMD64)$")
++    message(FATAL_ERROR "STRATA_HYBRID is Linux x86-64 only. The host trampoline is System V amd64 and the runtime shim uses dlopen.")
++  endif()
++  if(STRATA_HIP_GFX906)
++    message(FATAL_ERROR "STRATA_HYBRID cannot be combined with STRATA_HIP_GFX906")
++  endif()
++  if(STRATA_ENABLE_HIP)
++    message(FATAL_ERROR "STRATA_HYBRID keeps STRATA_ENABLE_HIP off and adds the HIP devices itself")
++  endif()
++endif()
++if(STRATA_ENABLE_HIP AND NOT STRATA_HYBRID)
+   include(cmake/hip_backend.cmake)
+ endif()
+ # Tests are on by default when the build can run them.  What they need: their sources (src/**/*_test.cpp, tests/core,
+@@ -1456,3 +1471,16 @@ option(STRATA_BUILD_DSV41 "Build strata-dsv41: DeepSeek-V4.1-Flash-1214 cleanroo
+ if(STRATA_BUILD_DSV41 AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/src/dsv41/CMakeLists.txt")
+   add_subdirectory(src/dsv41 dsv41)
+ endif()
++
++# The hybrid patching is target surgery on targets the whole file creates: hybrid.cmake
++# adds definitions, sources, link options and the wrapped HIP archive to strata_core,
++# strata_kernels, strata_engine, strata_prefill, strata_qwen35 and strata_spec (GPU
++# runtime via strata_gpu_engine(), CPU kernels via strata_cpu_kernels()) and to the
++# strata/strata-device binaries.  Before 0.2.16 the chain included it beside
++# hip_backend.cmake - a setup-only file - which worked because those targets were defined
++# at top level earlier in the file.  Include it last: every guarded target lookup then
++# sees the finished graph, exactly like the 0.2.12-era include at the tail of the GPU
++# section.
++if(STRATA_HYBRID)
++  include(cmake/hybrid.cmake)
++endif()
+diff --git a/engine/cmake/hip-host-tramp.py b/engine/cmake/hip-host-tramp.py
+new file mode 100644
+index 00000000000..caa17e09da7
+--- /dev/null
++++ b/engine/cmake/hip-host-tramp.py
+@@ -0,0 +1,99 @@
++#!/usr/bin/env python3
++# System V amd64 trampolines. strata_hybrid_on_hip picks the hipdual_ copy.
++# Only strata's own text symbols: wrapping libstdc++ instantiations would replace the C++ runtime.
++import re
++import subprocess
++import sys
++from pathlib import Path
++
++
++def parse_nm(line):
++    matched = re.match(r"^[0-9a-fA-F]+\s+([A-Za-z])\s+(\S+)\s*$", line)
++    if matched:
++        return matched.group(2), matched.group(1)
++    matched = re.match(r"^\s+([A-Za-z])\s+(\S+)\s*$", line)
++    if matched:
++        return matched.group(2), matched.group(1)
++    return None
++
++
++def text_symbols(path):
++    result = subprocess.run(["nm", "-g", path], check=True, capture_output=True, text=True)
++    found = set()
++    for line in result.stdout.splitlines():
++        parsed = parse_nm(line)
++        if parsed is None:
++            continue
++        name, type_ = parsed
++        if type_ in ("T", "W"):
++            found.add(name)
++    return found
++
++
++def write_file(path, body):
++    temporary = Path(str(path) + ".tmp")
++    temporary.write_text(body)
++    temporary.replace(path)
++
++
++def main():
++    if len(sys.argv) < 5:
++        sys.exit("usage: hip-host-tramp.py ASM WRAP HIP.a LIBS...")
++    asm_out = Path(sys.argv[1])
++    wrap_out = Path(sys.argv[2])
++    hip_archive = sys.argv[3]
++    libraries = sys.argv[4:]
++
++    cuda = set()
++    for library in libraries:
++        cuda.update(text_symbols(library))
++    hip = text_symbols(hip_archive)
++
++    names = []
++    for name in sorted(hip):
++        matched = re.match(r"^hipdual_(.+)", name)
++        if matched is None:
++            continue
++        base = matched.group(1)
++        if base not in cuda:
++            continue
++        # strata's namespace only. _ZNK is a const method. libstdc++ and main stay out.
++        if re.match(r"^_ZN(?:K|V|KV|VK)*6strata", base) is None:
++            continue
++        names.append(base)
++    if not names:
++        sys.exit("hip-host-tramp: no shared strata host symbols")
++
++    asm = (
++        "# Generated by hip-host-tramp.py. A cross-TU call lands here, then tail-jumps\n"
++        "# to the nvcc copy or the hipdual_ copy. The stack is back to the caller's\n"
++        "# frame before the jump, so the callee's unwind info applies.\n"
++        '.section .note.GNU-stack,"",@progbits\n'
++        ".section .text\n"
++    )
++    wrap = ""
++    for base in names:
++        wrapped = f"__wrap_{base}"
++        asm += (
++            f".globl {wrapped}\n"
++            f".type {wrapped}, @function\n"
++            f"{wrapped}:\n"
++            "\tpushq %rax\n"
++            "\tmovq strata_hybrid_on_hip@GOTTPOFF(%rip), %rax\n"
++            "\tmovl %fs:(%rax), %eax\n"
++            "\ttestl %eax, %eax\n"
++            "\tpopq %rax\n"
++            "\tjnz 1f\n"
++            f"\tjmp __real_{base}\n"
++            "1:\n"
++            f"\tjmp hipdual_{base}\n"
++        )
++        wrap += f"--wrap={base}\n"
++
++    write_file(asm_out, asm)
++    write_file(wrap_out, wrap)
++    print(f"hip-host-tramp: {len(names)} host symbols", file=sys.stderr)
++
++
++if __name__ == "__main__":
++    main()
+diff --git a/engine/cmake/hybrid.cmake b/engine/cmake/hybrid.cmake
+new file mode 100644
+index 00000000000..10907dc1335
+--- /dev/null
++++ b/engine/cmake/hybrid.cmake
+@@ -0,0 +1,562 @@
++# STRATA_HYBRID. The HIP copies use a hybrid ordinal. hipSetDevice takes a HIP index.
++# include/strata/hip_compat/hybrid_ordinal.h translates at that boundary.
++if(NOT STRATA_HYBRID)
++  return()
++endif()
++
++# Targets created after this file is included (strata_mmq holds moe_fused.cu)
++# pick this up. The marker has to be in that CUDA object and in the HIP object.
++add_compile_definitions(STRATA_HYBRID=1)
++
++if(NOT DEFINED CMAKE_HIP_ARCHITECTURES OR CMAKE_HIP_ARCHITECTURES STREQUAL "")
++  message(FATAL_ERROR "STRATA_HYBRID needs CMAKE_HIP_ARCHITECTURES")
++endif()
++set(CMAKE_HIP_ARCHITECTURES "${CMAKE_HIP_ARCHITECTURES}" CACHE STRING "" FORCE)
++enable_language(HIP)
++# A configure that stops while HIP is enabling caches CMAKE_HIP_FLAGS_<CONFIG>
++# empty, and the next configure of that folder then builds at -O0. Same repair
++# as cmake/hip_backend.cmake.
++foreach(_cfg IN ITEMS DEBUG RELEASE RELWITHDEBINFO MINSIZEREL)
++  string(STRIP "${CMAKE_HIP_FLAGS_${_cfg}_INIT}" _strata_init)
++  if("${CMAKE_HIP_FLAGS_${_cfg}}" STREQUAL "" AND NOT "${_strata_init}" STREQUAL "")
++    set(CMAKE_HIP_FLAGS_${_cfg} "${_strata_init}" CACHE STRING
++        "Flags used by the HIP compiler during ${_cfg} builds." FORCE)
++  endif()
++endforeach()
++enable_language(ASM)
++find_package(hip CONFIG REQUIRED)
++find_package(hipblas CONFIG REQUIRED)
++find_package(rocblas CONFIG REQUIRED)
++# Same optional dispatcher as cmake/hip_backend.cmake. The HIP copy of gemm.cu
++# is what runs on a HIP device. The CUDA prefill library is nvcc, so the
++# __HIPCC__ blocks there are compiled out.
++find_package(hipblaslt CONFIG QUIET)
++if(TARGET roc::hipblaslt)
++  set(STRATA_HIPBLASLT_AVAILABLE ON)
++  message(STATUS "Strata hybrid: hipBLASLt solution-table dispatch is available")
++else()
++  set(STRATA_HIPBLASLT_AVAILABLE OFF)
++  message(STATUS "Strata hybrid: hipBLASLt not found; solution-table dispatch is unavailable")
++endif()
++set(_hip_math roc::hipblas roc::rocblas)
++if(STRATA_HIPBLASLT_AVAILABLE)
++  list(APPEND _hip_math roc::hipblaslt)
++endif()
++
++set(_compat "${CMAKE_CURRENT_SOURCE_DIR}/include/strata/hip_compat/cuda_runtime.h")
++# Mirror src/ so a quoted include of a sibling header resolves next to the .hip
++# file. .cu files are linked as .hip; everything else keeps its name.
++file(GLOB_RECURSE _src_files CONFIGURE_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/src/*")
++set(_hip_files "")
++foreach(_f IN LISTS _src_files)
++  if(IS_DIRECTORY "${_f}")
++    continue()
++  endif()
++  file(RELATIVE_PATH _rel "${CMAKE_CURRENT_SOURCE_DIR}" "${_f}")
++  set(_compile FALSE)
++  # src/dsv41 is its own engine path (strata-dsv41, STRATA_BUILD_DSV41, OFF by default). The CUDA
++  # lane never compiles it into strata, so its HIP copies must not be globbed into strata_hip_objs
++  # either - their host-side helpers are not linked there and the engine link would fail.
++  if(NOT STRATA_BUILD_DSV41 AND _rel MATCHES "^src/dsv41/")
++    continue()
++  endif()
++  # src/split is likewise its own engine path (strata-split, STRATA_BUILD_SPLIT, OFF by default;
++  # opt-in and gated by its own add_subdirectory, CMakeLists.txt). Its sources take their geometry
++  # from the defines the sFNX Makefile passes (FNX_MODEL -> FNX_27B, FNX_NCARD), which
++  # src/split/CMakeLists reproduces on its own targets; the hybrid glob mirrors the tree without
++  # them, and the moko flavor gate broke exactly there: build/hip-src/src/split/src/gguf.hpp hit
++  # `#error "FNX_27B is unset"`, model.hpp `FNX_NCARD is unset` plus the constexpr/static_assert
++  # chain that reads it, and kernels.hpp joined the same way through model.hpp. The engine splits
++  # every layer across 2-4 cards with host-memory exchange; a HIP copy inside strata_hip_objs has
++  # no consumer in a hybrid build and no defines to compile with.
++  if(NOT STRATA_BUILD_SPLIT AND _rel MATCHES "^src/split/")
++    continue()
++  endif()
++  # src/image is not an engine path either: no engine-tree target compiles it. The
++  # upstream 0.2.13+ image family (DiT, text encoder, VAE) landed after the hybrid glob
++  # was written, and its mere presence in src/ made the glob copy qi21_dit.cu,
++  # qwen3vl_te.cu and te_dequant.cu into strata_hip_objs - whose host-side helpers
++  # (qi21_rope_table/qi21_positions in qi21_rope.cpp, te_dequant_f32_host in
++  # te_dequant_host.cpp) no CUDA lane ever compiles, so the whole-archive pull made the
++  # hybrid strata link fail on them. The image tools build their towers from
++  # terminal/tools/ and the vision tower is its own project (tools/vision/own); keep the
++  # family out of HIP reach exactly like dsv41 and split.
++  # 2026-12-19 (the moko flavor gate at 0.2.35, the first pin carrying nemochonk):
++  # the exclusion narrows to the COMPILATION units. Nemochonk is an engine path, not
++  # an orphan family - its .cu files compile in every flavor that builds them - and
++  # src/nemochonk/nc_safetensors.hpp reuses this family's safetensors reader: the
++  # HIP mirror of nc_engine.cu resolved "../image/vae/safetensors_lite.hpp" against
++  # hip-src/, where the directory-wide exclusion had left nothing, and the build
++  # stopped at [216/280] on exactly that include (the CUDA side compiles from the
++  # source tree and never saw it - the pin-1218b asymmetry). The narrowing keeps the
++  # exclusion's reason intact: image's .cu files stay out of the mirror and of
++  # strata_hip_objs, the whole-archive class above stays dead, and the headers mirror
++  # now as the inert symlinks every other header is - the pin-1218b rule shape.
++  # safetensors_lite.hpp includes only <cstdint>/<cstdio>/<map>/<memory>/<thread>/
++  # <string>/<vector>, so the mirrored copy compiles clean under HIP clang; the
++  # include sweep over the whole engine tree found nc_safetensors.hpp the only
++  # compiled unit reaching into any excluded family at this pin, and the rule diff
++  # over the pin's 1421-file list adds exactly the 25 non-.cu src/image files, zero
++  # .cu and zero removals elsewhere.
++  if(_rel MATCHES "^src/image/" AND _rel MATCHES "\\.cu$")
++    continue()
++  endif()
++  # src/inkling2 is likewise its own project - its CMakeLists opens
++  # project(strata_inkling) and the engine adds the folder only behind
++  # STRATA_BUILD_INKLING+STRATA_BUILD_INKLING2; neither strata nor strata-device
++  # links any strata_inkling target. With v0.2.19 it gained real device lanes:
++  # an NVIDIA subfolder (add_subdirectory(cuda) under STRATA_ENABLE_CUDA: the
++  # Inkling backend ink_cuda_backend.cu, ink_moe_fp4_sm120.cu, ink_cuda_main.cu)
++  # and its own custom-compiled HIP backend under hip/ (gated by
++  # STRATA_ENABLE_HIP - which hybrid builds leave OFF). The plugin units at its
++  # root (ep_dual_gpu.cu, hybrid_doorbell.cu) compile only into
++  # strata_inkling_ep_cuda, CUDA-gated, and no HIP-lane object names their
++  # symbols; a hip-src copy of any of them cannot even resolve the family's
++  # headers, because the mirror breaks their relative includes - cuda/ units
++  # hit the ink_backend.h beside the inkling2 root, and ep_dual_gpu.cu pulls
++  # ink_safetensors_loader.h, whose ../image/vae/safetensors_lite.hpp sits in
++  # the src/image family kept out of HIP reach just above. The whole family
++  # joins the dsv41/split/image exclusions (found by the hybrid link gate on
++  # momo).
++  if(_rel MATCHES "^src/inkling2/")
++    continue()
++  endif()
++  # src/hy4flash_gguf is likewise its own engine path: the HY4-Flash GGUF CUDA engine,
++  # added behind STRATA_BUILD_HY4_FLASH, which engine/CMakeLists.txt force-OFFs unless the
++  # build is the pure CUDA lane (STRATA_ENABLE_CUDA AND NOT STRATA_ENABLE_HIP). A hybrid
++  # build is exactly where that force-OFF applies - it leaves STRATA_ENABLE_HIP=ON - so
++  # neither lane compiles the family into strata, yet the glob mirrored all nineteen of its
++  # .cu files anyway. The hip-src copy of attention.cu reached own_decode.hpp's
++  # src-relative include "own/act_format.hpp", which the mirror cannot resolve; the units
++  # are pure CUDA on top of it (cub, cooperative_groups, src-relative own/ includes).
++  # No hybrid object names their symbols, so the family joins the dsv41/split/image/
++  # inkling2 exclusions (found by the hybrid link gate on momo at v0.2.29).
++  if(_rel MATCHES "^src/hy4flash_gguf/")
++    continue()
++  endif()
++  # src/ling32 and src/q4lite joined the tree after v0.2.22 and are standalone engines of
++  # their own: strata-ling32 behind STRATA_BUILD_LING32 (OFF by default, add_subdirectory
++  # (src/ling32)); the q4-lite Qwen4 engine standalone like ling32 by its own CMakeLists
++  # header - it compiles the src/ling32 kernels at the q4_lite geometry into its own targets
++  # ("strata-engine and strata-ling32 are not touched"). Neither hybrid lane compiles them
++  # into strata - the CUDA side of this gate built zero objects of them - yet the glob
++  # mirrored all fifty of their .cu files. hip-src q4lite/q4_model.hpp died on its
++  # cross-family include "ling32_model.hpp": the CUDA target carries
++  # target_include_directories(... ${engine_root}/src/ling32), which the mirror has no
++  # equivalent of. A hip-src copy of ling32 compiles on its own shim but has no consumer in
++  # the hybrid link - the same whole-archive link-failure class as the src/image family.
++  # Each family brings its own device lane when its own option is ON (ling32's LING32_HIP
++  # shim, q4lite's AMD wave32 block); out of the engine's reach when it is off. src/mgpu,
++  # which the glob also carries, is the opposite case: strata_mgpu() is an unconditional
++  # engine path (cmake/backends/mgpu.cmake) and its probe_kernels compile clean as HIP -
++  # it stays in the mirror.
++  # 2026-12-18 (the moko flavor gate at 0.2.34, pin-1218b): the exclusion narrows
++  # to the COMPILATION units. The families' .cu files stay out of the mirror and out
++  # of strata_hip_objs exactly as before -- no consumer in a hybrid link, the
++  # whole-archive failure class this exclusion was written for. Their HEADERS mirror
++  # now, as the inert symlinks every other header already is: the fork's rtx30
++  # commit (86c52ebe8) put a main-tree cross-include into the excluded directory --
++  # src/kernels/cuda/q4s_expert.cu's "../../q4lite/q4_codec.hpp" -- and the HIP
++  # mirror of that unit resolved the relative include against hip-src/, where the
++  # directory-wide exclusion had left nothing (the fatal error that stopped the moko
++  # build at [~206/259]; the CUDA side compiles from the source tree and never saw
++  # it). q4_codec.hpp includes only <cmath> and <cstdint>, and it is the only
++  # q4lite/ling32 header any compiled main-tree TU includes (grepped at the pin),
++  # so the mirrored copy compiles clean under HIP clang and nothing else changes:
++  # q4s_expert.hip was already in the compile list -- this only makes its include
++  # resolvable.
++  if(_rel MATCHES "^src/(ling32|q4lite)/" AND _rel MATCHES "\\.cu$")
++    continue()
++  endif()
++  # src/bridge is the same orphan class, found by the moko hybrid LINK gate at
++  # 0.2.34 (pin-1218c; the q4_codec include above fixed, the full compile
++  # finished, and the link died on two undefined references from the mirrored
++  # q4_cache_bridge_cuda.hip): strata::bridge::gdn_head_view and
++  # CacheBridge::gdn_block_live, both defined in src/bridge/q4_cache_bridge.cpp
++  # -- a .cpp the mirror carries as an inert symlink that no linked archive
++  # compiles. strata_bridge is what backends/bridge.cmake's own header says: a
++  # portable C++20 library, no GPU dependency, the cache translator between two
++  # MODEL geometries for .strata-bridge containers, "Opt-in: no engine binary
++  # links it". It is built only behind STRATA_BUILD_TESTS or STRATA_BUILD_BRIDGE
++  # (the nix package passes TESTS=OFF, BRIDGE defaults OFF), and its
++  # q4_cache_bridge_cuda.cu -- the batched GDN-state GEMMs -- compiles into it
++  # only under STRATA_ENABLE_CUDA AND NOT STRATA_ENABLE_HIP. Nothing in a
++  # hybrid engine runtime needs it: the translator is between model geometries,
++  # not between devices, and the engine's two-device machinery (the expert
++  # cache, the helper tier) names no bridge symbol -- the link named exactly
++  # these two, from exactly this one object. The family joins the
++  # dsv41/split/image/inkling2/hy4flash_gguf/ling32/q4lite exclusions: mere
++  # presence in src/ is not a consumer.
++  if(_rel MATCHES "^src/bridge/")
++    continue()
++  endif()
++  # src/nemochonk is the same standalone-engine class, found by the moko hybrid
++  # flavor gate at 0.2.35 — the first pin carrying nemochonk, 0.2.35's headline
++  # model. STRATA_BUILD_NEMOCHONK and _PACK are OFF in the root build and the
++  # package turns neither on: the runtime that wants them (strata-nemochonk, the
++  # Mistral 5 NemoChonk-Nano-95B/Flash-422B native engine) opens its own
++  # project(), builds its own device lanes (NEMOCHONK_CUDA/HIP/SYCL), and never
++  # rides the hybrid mirror — no engine-tree backend names any of its sources
++  # (cuda.cmake/hip.cmake), and the strata binary's compile set knew nothing of
++  # it before 0.2.35. The glob mirrored its .cu files anyway and the flavor gate
++  # stopped twice on them: the HIP mirror of nc_engine.cu died on nc_mmproj.hpp's
++  # "third_party/stb/stb_image.h" (the engine-root include the mirror carries no
++  # path for), and ncx/ncx_bw_mma_probe.cu — a standalone sm_120a fragment
++  # layout check, "not part of any target" by its own header line — died on
++  # NVIDIA-only '+f' asm constraints. The family also carries the mains the glob
++  # must never collect twice (ncx_main.cu, the pack engines' mains, the probes'
++  # — q36ref.cu's is the one hipdual_main the archive tolerates). The whole
++  # family joins the dsv41/split/image/inkling2/hy4flash_gguf/ling32/q4lite/
++  # bridge exclusions: mere presence in src/ is not a consumer.
++  if(_rel MATCHES "^src/nemochonk/")
++    continue()
++  endif()
++  # src/glimmer is the same standalone-engine class, found by the moko hybrid
++  # build on momo at 0.2.38 — the first pin carrying it (0.2.38's headline
++  # family, strata-glimmer for Muse-Glimmer 1.5, upstream 91eb3c22e).
++  # STRATA_BUILD_GLIMMER is OFF in the root build and the package turns it
++  # off: strata-glimmer opens its own project() and builds its own device
++  # lanes (0.2.38 wires HIP/SYCL/Metal into its build.py), cuda.cmake and
++  # hip.cmake name none of its sources, and no engine-root unit includes a
++  # glimmer header. The glob mirrored its .cu files anyway and the mirror
++  # died twice on the compiled set: glimmer_ada_attn.cuh's __ldcs(const
++  # uint4*) — CUDA's intrinsic, with no uint4 overload in HIP's amd_detail
++  # headers — and nc_kernels.cuh's unconditional #include <cuda_fp8.h>,
++  # absent from the hip_compat mapping. Neither is a shim hole to fill: the
++  # family ships its own HIP lanes and belongs on no mirror. The whole
++  # family joins the dsv41/split/image/inkling2/hy4flash_gguf/ling32/q4lite/
++  # bridge/nemochonk exclusions: mere presence in src/ is not a consumer.
++  if(_rel MATCHES "^src/glimmer/")
++    continue()
++  endif()
++  if(_rel MATCHES "\\.cu$")
++    # Keep the .cu name so a sibling #include "foo.cu" still resolves, and
++    # compile a .hip link of the same file. Tests, benches, and the NVFP4
++    # units are not a second device path.
++    set(_cu_dst "${CMAKE_BINARY_DIR}/hip-src/${_rel}")
++    get_filename_component(_cu_dir "${_cu_dst}" DIRECTORY)
++    file(MAKE_DIRECTORY "${_cu_dir}")
++    if(NOT EXISTS "${_cu_dst}")
++      file(CREATE_LINK "${_f}" "${_cu_dst}" SYMBOLIC)
++    endif()
++    # gdn_chunk.cu is the Volta recurrence. The CUDA prefill target compiles it.
++    # Its file-scope __half is behind a non-HIP include, and the HIP call
++    # sites are inside STRATA_EXPERIMENTAL_SM60, which this build leaves off.
++    # The moe_ws family (upstream #3752, landed with the 0.2.7 rebase) is the
++    # GP100 weight-stationary experts: pure PTX (prmt/mad.wide/f16x2 asm), a
++    # strata_mmq source only under STRATA_EXPERIMENTAL_SM60, gated at run time
++    # to cc-6.0-only machines. A HIP copy of it cannot compile (PTX constraints)
++    # and could never dispatch on an AMD device, so it stays out of the glob too.
++    # The same class, added by upstream v0.2.12: moe_iq4_w4a8.cu is the Turing+
++    # pipelined IQ4 w4a8 kernel (mma.m16n8k32, cp.async, __cvta_generic_to_shared
++    # - the moko flavor's HIP copy failed at gfx1150 on exactly those). Its one
++    # caller is moe_mmq.cu's Context::run iq4_w4a8 block, which sits inside
++    # `#if !defined(GGML_USE_HIP)`, and the HIP MMQ objects carry GGML_USE_HIP=1:
++    # no HIP object ever names its symbols, so it joins the exclusions rather
++    # than the file's own GGML_USE_HIP stub body (that body exists for the
++    # gfx906 backend, which compiles every CUDA source as HIP). And
++    # gdn_harness.cu is the GDN parity harness: an add_executable test target
++    # whose fixture header lives in tests/gdn/ - outside the src/ mirror - so
++    # it is the test class the glob already skips; upstream just did not name
++    # it _test/_bench/_parity. hip_unsloth_verify.cu (upstream 9e3ad2778, v0.2.19)
++    # joins it: a standalone verification harness with its own main(), outside
++    # upstream's default HIP pool entirely (the plain HIP build never compiles
++    # it). The glob must not collect a second main() regardless of naming:
++    # prefix-hip.py renames every HIP global - main included - to hipdual_*, so
++    # two globbed mains collide as one hipdual_main in strata_hip_kernels.a
++    # (q36ref.cu already contributes one; upstream builds it as its own
++    # strata-q36ref executable, never beside strata).
++    if(_rel MATCHES "/mmq_nvfp4|/mmq_kq_lib\\.cu|/ggml_cuda_host\\.cu|/gdn_chunk\\.cu$|/moe_ws(_gu_iq2|_gu_iq3|_down)?\\.cu$|/gdn_harness\\.cu$|/moe_iq4_w4a8\\.cu$|_test\\.cu|_bench\\.cu|_parity\\.cu|_verify\\.cu")
++      continue()
++    endif()
++    # Upstream's absent-twin contract: a .cu with a sibling <name>_absent.cpp
++    # is a unit upstream never compiles for HIP - the plain HIP build names the
++    # stub instead (backends/hip.cmake lists moe_fp4_tc_absent, dense_fp4_tc_absent,
++    # moe_fp8_mxf_tc_absent and nvfp4_decode_sm120_absent as strata_pf_own /
++    # strata_kernels sources; backends/cuda.cmake compiles the real units only
++    # into the sm_120-gated strata_pf_fp4 and its kernels lane). The glob already
++    # compiles the stub .cpp on the HIP side, so compiling the real unit beside
++    # it duplicates the stubs' symbols - and for the Blackwell tensor-core units
++    # upstream added with v0.2.19 (dense_fp4_tc.cu, moe_fp4_tc.cu,
++    # moe_fp8_mxf_tc.cu, nvfp4_decode_sm120.cu) it fails outright: their
++    # cuda_fp4.h and sm_120a intrinsics do not exist in HIP clang (hip link gate
++    # on momo, 'cuda_fp4.h' file not found). The twin marker keeps this
++    # exclusion self-maintaining for units upstream adds later.
++    get_filename_component(_stem "${_rel}" NAME_WE)
++    get_filename_component(_twin_dir "${_rel}" DIRECTORY)
++    if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/${_twin_dir}/${_stem}_absent.cpp")
++      continue()
++    endif()
++    string(REGEX REPLACE "\\.cu$" ".hip" _rel_out "${_rel}")
++    set(_compile TRUE)
++  else()
++    set(_rel_out "${_rel}")
++  endif()
++  set(_dst "${CMAKE_BINARY_DIR}/hip-src/${_rel_out}")
++  get_filename_component(_dir "${_dst}" DIRECTORY)
++  file(MAKE_DIRECTORY "${_dir}")
++  if(NOT EXISTS "${_dst}")
++    file(CREATE_LINK "${_f}" "${_dst}" SYMBOLIC)
++  endif()
++  if(_compile)
++    list(APPEND _hip_files "${_dst}")
++  endif()
++endforeach()
++if(NOT _hip_files)
++  message(FATAL_ERROR "STRATA_HYBRID: no .cu sources")
++endif()
++
++add_library(strata_hip_objs OBJECT ${_hip_files})
++set_source_files_properties(${_hip_files} PROPERTIES LANGUAGE HIP)
++target_include_directories(strata_hip_objs BEFORE PRIVATE
++  "${CMAKE_CURRENT_SOURCE_DIR}/include/strata/hip_compat"
++  "${CMAKE_CURRENT_SOURCE_DIR}/include"
++  "${CMAKE_CURRENT_SOURCE_DIR}/third_party/ggml")
++if(STRATA_GGML_DIR)
++  target_include_directories(strata_hip_objs PRIVATE
++    "${STRATA_GGML_DIR}/ggml/include"
++    "${STRATA_GGML_DIR}/ggml/src"
++    "${STRATA_GGML_DIR}/ggml/src/ggml-cuda")
++endif()
++# CMAKE_HIP_ARCHITECTURES is a CMake list (semicolons). The runtime check splits
++# STRATA_HIP_ARCHS on commas, the same way cmake/hip_backend.cmake does.
++string(REPLACE " " ";" _hip_arch_norm "${CMAKE_HIP_ARCHITECTURES}")
++set(STRATA_HIP_ARCH_LIST "")
++# Same allow-list as cmake/hip_backend.cmake.
++set(_strata_hip_validated gfx1100 gfx1201)
++set(_strata_hip_community gfx1101 gfx1200)
++set(_strata_hip_unvalidated gfx1010 gfx1011 gfx1012 gfx1102 gfx1103 gfx1030 gfx1031 gfx1032 gfx1034 gfx1150 gfx1151 gfx1152)
++foreach(_arch IN LISTS _hip_arch_norm)
++  if(_arch STREQUAL "")
++    continue()
++  endif()
++  string(REGEX REPLACE ":.*$" "" _base "${_arch}")
++  if(_base STREQUAL "gfx906")
++    message(FATAL_ERROR "STRATA_HYBRID does not build gfx906 (wave64). STRATA_HIP_GFX906 is a separate backend.")
++  elseif(_base IN_LIST _strata_hip_validated)
++  elseif(_base IN_LIST _strata_hip_community)
++    message(STATUS "Strata hybrid: ${_base} was validated by community reports (docs/AMD_HIP.md)")
++  elseif(_base IN_LIST _strata_hip_unvalidated)
++    message(WARNING "Strata hybrid: ${_base} builds, but it is not validated on a real card yet; please report results")
++  else()
++    message(FATAL_ERROR
++      "Strata hybrid supports the same wave32 architectures as the HIP backend "
++      "(unvalidated: ${_strata_hip_unvalidated}); CMAKE_HIP_ARCHITECTURES is '${CMAKE_HIP_ARCHITECTURES}'")
++  endif()
++  list(APPEND STRATA_HIP_ARCH_LIST "${_base}")
++endforeach()
++list(REMOVE_DUPLICATES STRATA_HIP_ARCH_LIST)
++if(NOT STRATA_HIP_ARCH_LIST)
++  message(FATAL_ERROR "STRATA_HYBRID: CMAKE_HIP_ARCHITECTURES is empty")
++endif()
++string(REPLACE ";" "," STRATA_HIP_ARCHS "${STRATA_HIP_ARCH_LIST}")
++# Same names as gfx_arch_is_gfx11_wmma. A gfx11 prefix is wider than the kernels.
++set(_wmma_arches gfx1100 gfx1101 gfx1102 gfx1103 gfx1150 gfx1151)
++set(_hip_wmma OFF)
++foreach(_arch IN LISTS STRATA_HIP_ARCH_LIST)
++  if(_arch IN_LIST _wmma_arches)
++    set(_hip_wmma ON)
++  endif()
++endforeach()
++set(_hip_defs
++  STRATA_USE_HIP=1
++  STRATA_HYBRID=1
++  "STRATA_HIP_ARCHS=\"${STRATA_HIP_ARCHS}\"")
++if(STRATA_Q6K_EXPERTS)
++  list(APPEND _hip_defs STRATA_Q6K_EXPERTS=1)
++endif()
++if(_hip_wmma)
++  list(APPEND _hip_defs STRATA_WMMA_GFX11=1)
++endif()
++# rocBLAS is required above. hipBLASLt is optional. Both dispatchers stay
++# idle until STRATA_ROCBLAS_TUNING or STRATA_HIPBLASLT_TUNING names a table.
++list(APPEND _hip_defs STRATA_ROCBLAS_AVAILABLE=1)
++if(STRATA_HIPBLASLT_AVAILABLE)
++  list(APPEND _hip_defs STRATA_HIPBLASLT_AVAILABLE=1)
++endif()
++target_compile_definitions(strata_hip_objs PRIVATE ${_hip_defs})
++# CMake drops a repeated -include. SHELL keeps each header on the command.
++target_compile_options(strata_hip_objs PRIVATE
++  "$<$<COMPILE_LANGUAGE:HIP>:SHELL:-include ${_compat}>"
++  "$<$<COMPILE_LANGUAGE:HIP>:SHELL:-include ${CMAKE_CURRENT_SOURCE_DIR}/include/strata/hip_compat/hybrid_ordinal.h>"
++  "$<$<COMPILE_LANGUAGE:HIP>:-fPIC>")
++foreach(_hip IN LISTS _hip_files)
++  if(_hip MATCHES "elementwise\\.hip$|quantize_act\\.hip$")
++    set_source_files_properties("${_hip}" PROPERTIES COMPILE_OPTIONS "-ffp-contract=off")
++  endif()
++endforeach()
++set_target_properties(strata_hip_objs PROPERTIES POSITION_INDEPENDENT_CODE ON)
++target_link_libraries(strata_hip_objs PRIVATE hip::host ${_hip_math})
++
++set(_hip_archive "${CMAKE_BINARY_DIR}/libstrata_hip_kernels.a")
++file(GENERATE OUTPUT "${CMAKE_BINARY_DIR}/hip-objs.txt" CONTENT
++  "$<JOIN:$<TARGET_OBJECTS:strata_hip_objs>,\n>\n")
++add_custom_command(
++  OUTPUT "${_hip_archive}"
++  COMMAND python3 "${CMAKE_CURRENT_SOURCE_DIR}/cmake/prefix-hip.py" "${_hip_archive}" "${CMAKE_BINARY_DIR}/hip-objs.txt"
++  DEPENDS strata_hip_objs "${CMAKE_CURRENT_SOURCE_DIR}/cmake/prefix-hip.py"
++  VERBATIM)
++add_custom_target(strata_hip_kernels_a DEPENDS "${_hip_archive}")
++
++set(_wraps
++  cudaDeviceCanAccessPeer cudaDeviceDisablePeerAccess cudaDeviceEnablePeerAccess
++  cudaDeviceGetAttribute cudaDeviceGetStreamPriorityRange cudaDeviceSynchronize
++  cudaDriverGetVersion
++  cudaEventCreate cudaEventCreateWithFlags cudaEventDestroy cudaEventElapsedTime
++  cudaEventQuery cudaEventRecord cudaEventSynchronize
++  cudaFree cudaFreeHost
++  cudaFuncGetAttributes cudaFuncGetName cudaFuncSetAttribute
++  cudaGetDevice cudaGetDeviceCount cudaGetDeviceProperties_v2
++  cudaGetDriverEntryPointByVersion cudaGetErrorString cudaGetLastError cudaGetSymbolAddress
++  cudaGraphDestroy cudaGraphExecDestroy cudaGraphGetEdges_v2 cudaGraphGetNodes
++  cudaGraphInstantiate cudaGraphKernelNodeGetParams cudaGraphLaunch cudaGraphNodeGetType
++  cudaGraphUpload
++  cudaHostAlloc cudaHostGetDevicePointer cudaHostRegister cudaHostUnregister
++  cudaInitDevice cudaLaunchHostFunc cudaLaunchKernel cudaLaunchKernelExC
++  cudaMalloc cudaMallocHost
++  cudaMemcpy cudaMemcpy2DAsync cudaMemcpyAsync cudaMemcpyPeer cudaMemcpyPeerAsync
++  cudaMemGetInfo cudaMemset cudaMemsetAsync
++  cudaOccupancyMaxActiveBlocksPerMultiprocessorWithFlags cudaOccupancyMaxActiveClusters
++  cudaPeekAtLastError
++  __cudaPopCallConfiguration __cudaPushCallConfiguration
++  cudaRuntimeGetVersion cudaSetDevice
++  cudaStreamBeginCapture cudaStreamCreate cudaStreamCreateWithFlags cudaStreamCreateWithPriority
++  cudaStreamDestroy cudaStreamEndCapture cudaStreamGetCaptureInfo_v3 cudaStreamIsCapturing
++  cudaStreamQuery cudaStreamSynchronize cudaStreamWaitEvent
++  cublasCreate_v2 cublasDestroy_v2 cublasGemmEx cublasGemmStridedBatchedEx
++  cublasSetMathMode cublasSetStream_v2 cublasSetWorkspace_v2 cublasSgemm_v2)
++if(CUDAToolkit_VERSION VERSION_GREATER_EQUAL 13)
++  # CUDA 13 exports only the plain cudaGetDeviceProperties, cudaGraphGetEdges,
++  # and cudaStreamGetCaptureInfo, with the signatures CUDA 12 kept on the
++  # _v2/_v3 names. The wrap name must match the name the link references,
++  # and the shim pairs in src/core/hybrid_runtime.cpp flip on the same
++  # switch. cmake 4 no longer knows the bare list(REPLACE), so the swap
++  # uses the TRANSFORM form with anchored patterns.
++  list(TRANSFORM _wraps REPLACE "^cudaGetDeviceProperties_v2$" "cudaGetDeviceProperties")
++  list(TRANSFORM _wraps REPLACE "^cudaGraphGetEdges_v2$" "cudaGraphGetEdges")
++  list(TRANSFORM _wraps REPLACE "^cudaStreamGetCaptureInfo_v3$" "cudaStreamGetCaptureInfo")
++endif()
++set(_wrap_flags "-Wl,--export-dynamic")
++foreach(_w IN LISTS _wraps)
++  list(APPEND _wrap_flags "-Wl,--wrap=${_w}")
++endforeach()
++
++target_compile_definitions(strata_core PUBLIC STRATA_HYBRID=1 "STRATA_HIP_ARCHS=\"${STRATA_HIP_ARCHS}\"")
++target_sources(strata_core PRIVATE
++  "${CMAKE_CURRENT_SOURCE_DIR}/src/core/hybrid_runtime.cpp"
++  "${CMAKE_CURRENT_SOURCE_DIR}/src/core/hybrid_hip.cpp")
++target_link_options(strata_core INTERFACE ${_wrap_flags})
++# The shims call __real_cublas*. strata-device links strata_core and not
++# strata_prefill, so cuBLAS has to travel with the shims.
++# hip::host rides along for the same reason: hybrid_hip.cpp is IN strata_core and
++# calls hipGetDeviceCount/hipLaunchKernel/..., and every target that links the
++# engine now needs the HIP runtime too - the GPU-section conversation batteries
++# (conversation_snapshot_test et al.) link strata_core and used to fail at ld with
++# undefined hip* references. The flavor never saw it because the hybrid flavors
++# build with STRATA_BUILD_TESTS=OFF; it is not flavor-only: any hybrid build with
++# tests on hit it.
++# Propagation is LINK-only: hip::host's imported interface carries
++# INTERFACE_COMPILE_DEFINITIONS __HIP_PLATFORM_AMD__=1, and a CUDA-compiled target that
++# links strata_core (strata_kernels is one) would then flip the AMD intrinsic guards in
++# the shared warp-sum headers and fail nvcc. hip::amdhip64 is the runtime itself; its
++# interface adds only the library, its headers as SYSTEM includes and the harmless
++# USE_PROF_API.
++function(_strata_hybrid_rawlibs out)
++  # The imported HIP targets (hip::host and everything linking it - roc::hipblas and
++  # roc::rocblas chain to hip::host) carry INTERFACE_COMPILE_DEFINITIONS
++  # __HIP_PLATFORM_AMD__=1. Only the library files may enter strata_core's link
++  # interface: a compile definition there would flip the AMD intrinsic guards of every
++  # CUDA-compiled target in the closure.
++  set(_libs "")
++  foreach(_t IN ITEMS hip::amdhip64 ${_hip_math})
++    if(NOT TARGET ${_t})
++      continue()
++    endif()
++    # hip-config in ROCm 7 imports the runtime ONLY as *_RELWITHDEBINFO (the hip
++    # flavor is built RelWithDebInfo); hipblas/rocblas import _RELEASE. CMake's own
++    # link resolution falls back through those variants, so the resolver walks the
++    # same set.
++    foreach(_prop IN ITEMS IMPORTED_LOCATION IMPORTED_LOCATION_RELEASE IMPORTED_LOCATION_RELWITHDEBINFO IMPORTED_IMPLIB IMPORTED_IMPLIB_RELEASE IMPORTED_IMPLIB_RELWITHDEBINFO)
++      get_target_property(_loc ${_t} ${_prop})
++      if(_loc AND NOT _loc STREQUAL "${_prop}-NOTFOUND")
++        list(APPEND _libs "${_loc}")
++        break()
++      endif()
++    endforeach()
++  endforeach()
++  if(NOT _libs)
++    message(FATAL_ERROR "hybrid: no imported HIP runtime library found")
++  endif()
++  set(${out} ${_libs} PARENT_SCOPE)
++endfunction()
++_strata_hybrid_rawlibs(_hip_link)
++add_library(strata_hip_runtime INTERFACE)
++target_link_libraries(strata_hip_runtime INTERFACE ${_hip_link})
++target_link_libraries(strata_core PUBLIC CUDA::cublas strata_hip_runtime)
++
++foreach(_tgt IN ITEMS strata strata-device)
++  if(TARGET ${_tgt})
++    target_link_libraries(${_tgt} PRIVATE hip::host ${_hip_math})
++  endif()
++endforeach()
++
++# The kernel archive is for the engine. strata-device only enumerates.
++# Whole-archive is appended after the static libs, and it introduces
++# references to host .cpp symbols those libs define. Rescan them.
++if(TARGET strata)
++  add_dependencies(strata strata_hip_kernels_a)
++  set(_rescan "")
++  foreach(_lib IN ITEMS
++      strata_core strata_kernels strata_engine
++      strata_prefill strata_qwen35 strata_spec
++      ggml-base ggml-cpu)
++    if(TARGET ${_lib})
++      list(APPEND _rescan "$<TARGET_FILE:${_lib}>")
++    endif()
++  endforeach()
++  target_sources(strata PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src/program/hip_probe.cpp")
++  target_compile_definitions(strata PRIVATE STRATA_HYBRID=1)
++  target_link_libraries(strata PRIVATE
++    -Wl,--whole-archive "${_hip_archive}" -Wl,--no-whole-archive
++    "-Wl,--start-group" ${_rescan} "-Wl,--end-group")
++endif()
++
++# The trampoline list resolves at generate time (cmake_language DEFER): every target
++# the file graph creates - GPU runtime, CPU kernels, and on older trees strata_mmq -
++# is then one of the wrapped hosts, whichever order the includes land in.
++function(_strata_hybrid_trampolines)
++  if(NOT TARGET strata)
++    return()
++  endif()
++  set(_tramp_s "${CMAKE_BINARY_DIR}/hip-host-tramp.s")
++  set(_tramp_w "${CMAKE_BINARY_DIR}/hip-host-wrap.txt")
++  set(_tramp_libs "")
++  set(_tramp_deps strata_hip_kernels_a)
++  foreach(_lib IN ITEMS
++      strata_core strata_kernels strata_engine
++      strata_prefill strata_qwen35 strata_spec
++      ggml-base ggml-cpu)
++    if(TARGET ${_lib})
++      target_compile_definitions(${_lib} PRIVATE STRATA_HYBRID=1)
++      list(APPEND _tramp_libs "$<TARGET_FILE:${_lib}>")
++      list(APPEND _tramp_deps ${_lib})
++    endif()
++  endforeach()
++  add_custom_command(
++    OUTPUT "${_tramp_s}" "${_tramp_w}"
++    COMMAND python3 "${CMAKE_CURRENT_SOURCE_DIR}/cmake/hip-host-tramp.py"
++            "${_tramp_s}" "${_tramp_w}" "${_hip_archive}" ${_tramp_libs}
++    DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/cmake/hip-host-tramp.py" "${_hip_archive}" ${_tramp_deps}
++    VERBATIM)
++  add_library(strata_hip_tramp STATIC "${_tramp_s}")
++  set_source_files_properties("${_tramp_s}" PROPERTIES GENERATED TRUE)
++  set_target_properties(strata_hip_tramp PROPERTIES LINKER_LANGUAGE C POSITION_INDEPENDENT_CODE ON)
++  add_dependencies(strata strata_hip_tramp)
++  # The trampoline archive and the CUDA archives are one rescan group. --wrap
++  # sends the engine's calls to the trampoline, and the trampoline's __real_
++  # references have to pull the nvcc objects back out of those archives.
++  target_link_libraries(strata PRIVATE
++    "-Wl,--start-group" "$<TARGET_FILE:strata_hip_tramp>" ${_tramp_libs} "-Wl,--end-group")
++  target_link_options(strata PRIVATE "LINKER:@${_tramp_w}")
++endfunction()
++cmake_language(DEFER CALL _strata_hybrid_trampolines)
+diff --git a/engine/cmake/prefix-hip.py b/engine/cmake/prefix-hip.py
+new file mode 100644
+index 00000000000..aa7eb766304
+--- /dev/null
++++ b/engine/cmake/prefix-hip.py
+@@ -0,0 +1,97 @@
++#!/usr/bin/env python3
++# Rename HIP globals so they can sit beside the CUDA objects compiled from the
++# same sources. A defined symbol is renamed in every object that mentions it,
++# including undefined references, so a call from one HIP object to another
++# follows the prefix. A symbol the HIP objects never define stays unprefixed
++# and binds to the CUDA object.
++import re
++import shutil
++import subprocess
++import sys
++from pathlib import Path
++
++
++def skip_name(name):
++    if name.startswith(("hipdual_", "hip", "__hip")):
++        return True
++    return "@" in name
++
++
++def parse_nm(line):
++    # BSD nm: "0000 T name" / "     U name". POSIX nm: "name T [value]".
++    matched = re.match(r"^[0-9a-fA-F]+\s+([A-Za-z])\s+(\S+)\s*$", line)
++    if matched:
++        return matched.group(2), matched.group(1)
++    matched = re.match(r"^\s+([A-Za-z])\s+(\S+)\s*$", line)
++    if matched:
++        return matched.group(2), matched.group(1)
++    matched = re.match(r"^(\S+)\s+([A-Za-z])(?:\s|$)", line)
++    if matched:
++        return matched.group(1), matched.group(2)
++    return None
++
++
++def nm_symbols(path):
++    result = subprocess.run(["nm", "-g", path], check=True, capture_output=True, text=True)
++    rows = []
++    for line in result.stdout.splitlines():
++        parsed = parse_nm(line)
++        if parsed is None or skip_name(parsed[0]):
++            continue
++        rows.append(parsed)
++    return rows
++
++
++def defined_type(type_):
++    # U is undefined. Every other global type nm -g prints is a definition.
++    return len(type_) == 1 and type_.isupper() and type_ != "U"
++
++
++def main():
++    if len(sys.argv) != 3:
++        sys.exit("usage: prefix-hip.py OUT LISTFILE")
++    out = Path(sys.argv[1])
++    objs = [line for line in Path(sys.argv[2]).read_text().splitlines() if line]
++    if not objs:
++        sys.exit("no HIP objects")
++
++    defined = set()
++    present = []
++    for src in objs:
++        names = {}
++        for name, type_ in nm_symbols(src):
++            names[name] = True
++            if defined_type(type_):
++                defined.add(name)
++        present.append(names)
++
++    directory = Path(str(out) + ".objs")
++    shutil.rmtree(directory, ignore_errors=True)
++    directory.mkdir()
++
++    renamed = 0
++    for index, src in enumerate(objs):
++        dst = directory / f"{index:05d}.o"
++        shutil.copy2(src, dst)
++        mapping = []
++        for name in sorted(present[index]):
++            if name not in defined:
++                continue
++            mapping.append(f"{name} hipdual_{name}\n")
++            renamed += 1
++        if not mapping:
++            continue
++        map_path = Path(str(dst) + ".map")
++        map_path.write_text("".join(mapping))
++        subprocess.run(["objcopy", f"--redefine-syms={map_path}", dst], check=True)
++
++    prefixed = sorted(directory.glob("*.o"))
++    if not prefixed:
++        sys.exit("no prefixed objects")
++    out.unlink(missing_ok=True)
++    subprocess.run(["ar", "rcs", out, *prefixed], check=True)
++    print(f"prefix-hip: {len(objs)} objects, {renamed} symbol mentions renamed", file=sys.stderr)
++
++
++if __name__ == "__main__":
++    main()
+diff --git a/engine/cmake/strata_gpu_engine.cmake b/engine/cmake/strata_gpu_engine.cmake
+index 699a8c90c66..3170a0996d1 100644
+--- a/engine/cmake/strata_gpu_engine.cmake
++++ b/engine/cmake/strata_gpu_engine.cmake
+@@ -412,7 +412,7 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
+     # prompt path borrows are served from RAM (the file source reads none of them).  The device calls are
+     # wrapped - conversation_transfer_test's pattern - and `pin = false` keeps the copy pageable, so this
+     # runs on a CPU-only PC.
+-    if(NOT STRATA_ENABLE_HIP AND UNIX AND NOT APPLE AND CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
++    if(NOT STRATA_ENABLE_HIP AND NOT STRATA_HYBRID AND UNIX AND NOT APPLE AND CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
+       add_executable(split_lend_complement_test tests/core/split_lend_complement_test.cpp)
+       target_link_libraries(split_lend_complement_test PRIVATE strata_engine)
+       target_link_options(split_lend_complement_test PRIVATE
+@@ -521,7 +521,7 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
+     target_link_libraries(conversation_validation_test PRIVATE strata_engine)
+     add_test(NAME conversation_validation_test COMMAND conversation_validation_test)
+     set_tests_properties(conversation_validation_test PROPERTIES ENVIRONMENT "CUDA_VISIBLE_DEVICES=-1" TIMEOUT 120)
+-    if(NOT STRATA_ENABLE_HIP AND UNIX AND NOT APPLE AND CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
++    if(NOT STRATA_ENABLE_HIP AND NOT STRATA_HYBRID AND UNIX AND NOT APPLE AND CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
+       add_executable(conversation_transfer_test src/core/conversation_validation_test.cpp)
+       target_compile_definitions(conversation_transfer_test PRIVATE CONVERSATION_TEST_TRANSFERS)
+       target_link_options(conversation_transfer_test PRIVATE
+diff --git a/engine/include/strata/core/device.hpp b/engine/include/strata/core/device.hpp
+index 1745f8f281d..dd40912032f 100644
+--- a/engine/include/strata/core/device.hpp
++++ b/engine/include/strata/core/device.hpp
+@@ -29,10 +29,9 @@ struct DeviceInfo {
+     std::string arch;              // HIP: gcnArchName without its feature suffix ("gfx1201"); empty on CUDA
+ };
+ 
+-// HIP builds: whether GPU `ordinal` can run this binary - its architecture must be one the binary was COMPILED
+-// for (STRATA_HIP_ARCHS, set by cmake/hip_backend.cmake) and it must run wave32.  "" when it can (or when there
+-// is no such device: the caller's own device errors apply), else the reason in a sentence.  A binary carried to
+-// another card would otherwise fail later with "invalid device function".  CUDA builds: always "".
++// HIP builds, and each HIP ordinal of a hybrid build: the architecture must be one the binary was COMPILED
++// for (STRATA_HIP_ARCHS) and the card must run wave32.  "" when it can (or when there is no such device: the
++// caller's own device errors apply), else the reason in a sentence.  A CUDA-only build always returns "".
+ std::string gpu_arch_problem(int ordinal);
+ 
+ // The GPU architectures this binary was compiled for ("gfx1100,gfx1201"); "" on CUDA builds.
+diff --git a/engine/include/strata/core/expert_cache.hpp b/engine/include/strata/core/expert_cache.hpp
+index 813f97679d2..14b2fe7ebe7 100644
+--- a/engine/include/strata/core/expert_cache.hpp
++++ b/engine/include/strata/core/expert_cache.hpp
+@@ -265,7 +265,7 @@ class ExpertCache {
+     }
+ 
+ private:
+-#if defined(STRATA_USE_HIP)
++#if defined(STRATA_USE_HIP) || defined(STRATA_HYBRID)
+     bool ensure_blocking_staging(std::size_t bytes, std::string& err);
+     uint8_t* blocking_staging_ = nullptr;
+     std::size_t blocking_staging_bytes_ = 0;
+diff --git a/engine/include/strata/core/expert_source.hpp b/engine/include/strata/core/expert_source.hpp
+index 3ec37c9b1b4..3a99e16839f 100644
+--- a/engine/include/strata/core/expert_source.hpp
++++ b/engine/include/strata/core/expert_source.hpp
+@@ -859,6 +859,16 @@ class FileExpertSource : public ExpertSource {
+     uint64_t resident_bytes() const { return complement_bytes_; }
+     bool complement_pinned() const { return complement_pinned_; }
+     bool complement_ready() const { return complement_ready_; }
++#if defined(STRATA_HYBRID)
++    static constexpr int kHybridHip = 8;
++    /// Device pointer for HIP device `hip_index`, or null when that device cannot see the row.
++    const uint8_t* apu_blob(int hip_index, int64_t layer, int64_t expert) const;
++    bool apu_ready() const {
++        for (const uint8_t* p : complement_apu_)
++            if (p != nullptr) return true;
++        return false;
++    }
++#endif
+     uint64_t locked_bytes() const { return complement_locked_; }
+     /// Lend-region slots whose experts the compact copy holds (the last ones of the cache).
+     int64_t resident_lent_slots() const { return complement_lent_slots_; }
+@@ -1350,6 +1360,10 @@ class FileExpertSource : public ExpertSource {
+     void* complement_arena_ = nullptr;
+     const uint8_t* complement_host_ = nullptr;
+     const uint8_t* complement_device_ = nullptr;
++#if defined(STRATA_HYBRID)
++    /// One hipHostGetDevicePointer per HIP device. A null slot keeps those rows off that device.
++    const uint8_t* complement_apu_[kHybridHip] = {};
++#endif
+     uint64_t complement_bytes_ = 0;
+     std::vector<uint64_t> complement_offsets_;
+     detail::ExchangeStorage exchange_storage_; // authoritative when active; original arenas still own memory
+diff --git a/engine/include/strata/core/remote_experts.hpp b/engine/include/strata/core/remote_experts.hpp
+index ed24d17fbe4..19c89f9d5b4 100644
+--- a/engine/include/strata/core/remote_experts.hpp
++++ b/engine/include/strata/core/remote_experts.hpp
+@@ -12,6 +12,11 @@
+ #include <utility>
+ #include <vector>
+ 
++#if defined(STRATA_HYBRID)
++extern "C" int strata_hybrid_is_hip_device(int ordinal);
++extern "C" int strata_hybrid_hip_index(int ordinal);
++#endif
++
+ namespace strata::core {
+ class RemoteExpertOpt;
+ 
+@@ -39,8 +44,13 @@ class RemoteExperts {
+                int64_t k, const int32_t* kind, const int32_t* primary_res,
+                std::string& err);
+     bool owns(int64_t index) const { return owned_[(size_t) index] != 0; }
+-    /// This helper's cache holds (layer, expert): begin() will take its rows unless the plan gave them away.
++    /// This helper's cache holds (layer, expert).
+     bool holds(int64_t layer, int32_t expert) const { return cache_.slot_of(layer, expert) >= 0; }
++#if defined(STRATA_HYBRID)
++    /// Cache membership, or a pinned row this HIP device can read. Decode uses this
++    /// so the CPU and PCIe path leave the row. holds() stays the cache.
++    bool claims(int64_t layer, int32_t expert) const;
++#endif
+     bool optimized_decode() const { return remote_opt_ != nullptr; }
+     bool finish(float* out, std::string& err);
+     int64_t resident() const { return cache_.resident(); }
+@@ -52,6 +62,13 @@ class RemoteExperts {
+     /// host time spent in begin() (staging + launches) and in finish() (waiting for this GPU), cumulative
+     double ms_begin() const { return ms_begin_; }
+     double ms_wait() const { return ms_wait_; }
++#if defined(STRATA_HYBRID)
++    /// After the RAM pin exists: rows this helper's cache does not hold are read from that pin.
++    /// The owner closes its helpers before the FileExpertSource they pin: close() drops this pointer,
++    /// and FileExpertSource::close drops the device views, so a helper never reads a closed pin.
++    void use_pinned(const FileExpertSource* src) { pinned_src_ = src; }
++    int64_t pinned_rows() const { return pinned_rows_; }
++#endif
+ 
+     /// STRATA_PREFILL_HELPER_SOURCE (opt-in): copy up to `n` cached blobs into the host buffers `dst[i]`
+     /// on this helper's own stream and wait.  `hit[i]` is set where this helper held (layer, expert); the
+@@ -98,6 +115,10 @@ class RemoteExperts {
+     int32_t* d_count_ = nullptr;
+     unsigned long long* d_ptr_ = nullptr;
+     std::vector<uint8_t> owned_;
++#if defined(STRATA_HYBRID)
++    const FileExpertSource* pinned_src_ = nullptr;
++    int64_t pinned_rows_ = 0;
++#endif
+     std::vector<uint8_t> layers_present_;
+     std::vector<int32_t> group_of_, group_id_;
+     std::vector<int32_t> start_, dst_, tok_, original_row_;
+diff --git a/engine/include/strata/hip_compat/cublas_v2.h b/engine/include/strata/hip_compat/cublas_v2.h
+index fc76897c206..29d340e5f25 100644
+--- a/engine/include/strata/hip_compat/cublas_v2.h
++++ b/engine/include/strata/hip_compat/cublas_v2.h
+@@ -10,7 +10,8 @@
+ #define CUBLAS_COMPUTE_32F rocblas_datatype_f32_r
+ #define CUBLAS_DEFAULT_MATH 0
+ #define CUBLAS_GEMM_DEFAULT rocblas_gemm_algo_standard
+-#define CUBLAS_GEMM_DEFAULT_TENSOR_OP rocblas_gemm_algo_standard
++#define CUBLAS_GEMM_DEFAULT_TENSOR_OP rocblas_gemm_algo_standard   // rocBLAS picks TC kernels by itself
++#define cudaDataType rocblas_datatype
+ #define CUBLAS_OP_N rocblas_operation_none
+ #define CUBLAS_OP_T rocblas_operation_transpose
+ #define CUBLAS_STATUS_SUCCESS rocblas_status_success
+@@ -47,7 +48,8 @@ inline rocblas_status cublasGemmEx(rocblas_handle h, rocblas_operation trans_a,
+ #define cudaDataType_t hipDataType
+ #define CUBLAS_DEFAULT_MATH HIPBLAS_DEFAULT_MATH
+ #define CUBLAS_GEMM_DEFAULT HIPBLAS_GEMM_DEFAULT
+-#define CUBLAS_GEMM_DEFAULT_TENSOR_OP HIPBLAS_GEMM_DEFAULT  // no separate tensor-op algo on AMD
++#define CUBLAS_GEMM_DEFAULT_TENSOR_OP HIPBLAS_GEMM_DEFAULT         // hipBLAS has no algo selection
++#define cudaDataType hipDataType
+ #define CUBLAS_OP_N HIPBLAS_OP_N
+ #define CUBLAS_OP_T HIPBLAS_OP_T
+ #define CUBLAS_STATUS_SUCCESS HIPBLAS_STATUS_SUCCESS
+diff --git a/engine/include/strata/hip_compat/cuda_runtime.h b/engine/include/strata/hip_compat/cuda_runtime.h
+index ef03f7da311..d42dcd7c327 100644
+--- a/engine/include/strata/hip_compat/cuda_runtime.h
++++ b/engine/include/strata/hip_compat/cuda_runtime.h
+@@ -26,6 +26,9 @@
+ #define cudaDevAttrIntegrated hipDeviceAttributeIntegrated
+ #define cudaDeviceGetAttribute hipDeviceGetAttribute
+ #define cudaDeviceGetPCIBusId hipDeviceGetPCIBusId
++// CUDA marks a by-value kernel parameter as read-only device memory; HIP already
++// passes by-value parameters grid-constant, so the attribute only has to vanish.
++#define __grid_constant__
+ #define cudaDeviceCanAccessPeer hipDeviceCanAccessPeer
+ #define cudaDeviceEnablePeerAccess hipDeviceEnablePeerAccess
+ #define cudaDeviceDisablePeerAccess hipDeviceDisablePeerAccess
+@@ -111,6 +114,7 @@ hipError_t mem_get_info(size_t* free_bytes, size_t* total_bytes);
+ #define cudaMemGetInfo hipMemGetInfo
+ #endif
+ #define cudaMemcpy hipMemcpy
++#define cudaMemcpy2D hipMemcpy2D
+ #define cudaMemcpy2DAsync hipMemcpy2DAsync
+ #define cudaMemcpyAsync hipMemcpyAsync
+ #define cudaMemcpyPeerAsync hipMemcpyPeerAsync
+diff --git a/engine/include/strata/hip_compat/hybrid_ordinal.h b/engine/include/strata/hip_compat/hybrid_ordinal.h
+new file mode 100644
+index 00000000000..71aed8dec45
+--- /dev/null
++++ b/engine/include/strata/hip_compat/hybrid_ordinal.h
+@@ -0,0 +1,53 @@
++// Force-included after hip_compat/cuda_runtime.h on the HIP copies only.
++// That header maps cudaSetDevice onto hipSetDevice, which takes a HIP index.
++// These copies are called with the hybrid ordinal (CUDA count + HIP index).
++#pragma once
++#if defined(STRATA_HYBRID) && defined(__HIPCC__)
++
++#undef cudaSetDevice
++#undef cudaGetDevice
++#undef cudaGetDeviceProperties
++#undef cudaDeviceGetAttribute
++#undef cudaMalloc
++#undef cudaFree
++
++extern "C" int strata_hybrid_hip_index(int ordinal);
++extern "C" void strata_hybrid_note_device(int ordinal);
++extern "C" int strata_hybrid_current_ordinal(void);
++extern "C" int strata_hybrid_hip_malloc(void** p, size_t n);
++extern "C" int strata_hybrid_hip_free(void* p);
++
++static inline hipError_t strata_hybrid_hip_set_device(int ordinal) {
++    const int hip = strata_hybrid_hip_index(ordinal);
++    if (hip < 0) return hipErrorInvalidDevice;
++    const hipError_t e = hipSetDevice(hip);
++    if (e == hipSuccess) strata_hybrid_note_device(ordinal);
++    return e;
++}
++#define cudaSetDevice(d) strata_hybrid_hip_set_device(d)
++
++static inline hipError_t strata_hybrid_hip_get_device(int* out) {
++    if (out == nullptr) return hipErrorInvalidValue;
++    *out = strata_hybrid_current_ordinal();
++    return hipSuccess;
++}
++#define cudaGetDevice(p) strata_hybrid_hip_get_device(p)
++
++static inline hipError_t strata_hybrid_hip_get_props(hipDeviceProp_t* p, int ordinal) {
++    const int hip = strata_hybrid_hip_index(ordinal);
++    if (p == nullptr || hip < 0) return hipErrorInvalidDevice;
++    return hipGetDeviceProperties(p, hip);
++}
++#define cudaGetDeviceProperties(p, d) strata_hybrid_hip_get_props((p), (d))
++
++static inline hipError_t strata_hybrid_hip_get_attr(int* v, hipDeviceAttribute_t attr, int ordinal) {
++    const int hip = strata_hybrid_hip_index(ordinal);
++    if (v == nullptr || hip < 0) return hipErrorInvalidDevice;
++    return hipDeviceGetAttribute(v, attr, hip);
++}
++#define cudaDeviceGetAttribute(v, a, d) strata_hybrid_hip_get_attr((v), (a), (d))
++
++#define cudaMalloc(p, n) ((hipError_t) strata_hybrid_hip_malloc((void**) (p), (size_t) (n)))
++#define cudaFree(p) ((hipError_t) strata_hybrid_hip_free((void*) (p)))
++
++#endif
+diff --git a/engine/src/core/device.cu b/engine/src/core/device.cu
+index 5c59554bc99..d89829fd86f 100644
+--- a/engine/src/core/device.cu
++++ b/engine/src/core/device.cu
+@@ -6,6 +6,13 @@
+ #include <cstdio>
+ #include <cstring>
+ 
++#if defined(STRATA_HYBRID)
++extern "C" int strata_hybrid_device_count();
++extern "C" int strata_hybrid_is_hip_device(int ordinal);
++extern "C" const char* strata_hybrid_arch(int ordinal);
++extern "C" int strata_hybrid_hip_overflow();
++#endif
++
+ namespace strata::core {
+ 
+ namespace {
+@@ -76,12 +83,18 @@ const char* compiled_gpu_archs() {
+ }
+ 
+ int device_count() {
++#if defined(STRATA_HYBRID)
++    // cudaGetDeviceCount stays the CUDA devices. MMQ walks that list, and a HIP
++    // ordinal in it aborts the load. Listing and the helper path use this count.
++    return strata_hybrid_device_count();
++#else
+     int count = 0;
+     if (cudaGetDeviceCount(&count) != cudaSuccess) {   // HIP without a usable device reports an error, not 0
+         cudaGetLastError();
+         return 0;
+     }
+     return count < 0 ? 0 : count;
++#endif
+ }
+ 
+ // STRATA_PRIMARY_DEVICE: see the declaration in device.hpp.  0 = upstream's behavior (the runtime's first
+@@ -101,6 +114,13 @@ bool device_summary(int ordinal, std::string& name, std::string& detail) {
+ #if defined(STRATA_USE_HIP)
+     std::snprintf(buf, sizeof(buf), "arch %s, %.1f GiB, wave%d", base_arch(p.gcnArchName).c_str(),
+                   (double) p.totalGlobalMem / (1024.0 * 1024 * 1024), p.warpSize);
++#elif defined(STRATA_HYBRID)
++    if (strata_hybrid_is_hip_device(ordinal))
++        std::snprintf(buf, sizeof(buf), "HIP %s, %.1f GiB, wave%d", strata_hybrid_arch(ordinal),
++                      (double) p.totalGlobalMem / (1024.0 * 1024 * 1024), p.warpSize);
++    else
++        std::snprintf(buf, sizeof(buf), "compute capability %d.%d, %.1f GiB", p.major, p.minor,
++                      (double) p.totalGlobalMem / (1024.0 * 1024 * 1024));
+ #else
+     std::snprintf(buf, sizeof(buf), "compute capability %d.%d, %.1f GiB", p.major, p.minor,
+                   (double) p.totalGlobalMem / (1024.0 * 1024 * 1024));
+@@ -221,8 +241,32 @@ hipError_t mem_get_info(size_t* free_bytes, size_t* total_bytes) {
+ 
+ namespace strata::core {
+ 
++#if defined(STRATA_HYBRID) && defined(STRATA_HIP_ARCHS)
++bool hybrid_compiled_for(const std::string& arch);
++#endif
++
+ std::string gpu_arch_problem(int ordinal) {
+-#if defined(STRATA_USE_HIP)
++#if defined(STRATA_HYBRID)
++    // Both objects define STRATA_HYBRID. The HIP recompile's device count is
++    // only the HIP cards, so a hybrid ordinal past the NVIDIA devices would
++    // skip these checks on the STRATA_USE_HIP branch.
++    if (!strata_hybrid_is_hip_device(ordinal)) return "";
++    cudaDeviceProp p{};
++    if (cudaGetDeviceProperties(&p, ordinal) != cudaSuccess) {
++        cudaGetLastError();
++        return "";
++    }
++    const char* arch_c = strata_hybrid_arch(ordinal);
++    const std::string arch = arch_c != nullptr ? arch_c : "";
++    const std::string card = "GPU " + std::to_string(ordinal) + " (" + p.name + ", " + arch + ")";
++#if defined(STRATA_HIP_ARCHS)
++    if (!hybrid_compiled_for(arch))
++        return card + " is not an architecture this Strata engine was compiled for (" + STRATA_HIP_ARCHS + ")";
++#endif
++    if (p.warpSize != 32)
++        return card + " runs wave" + std::to_string(p.warpSize) + "; Strata's HIP kernels need wave32";
++    return "";
++#elif defined(STRATA_USE_HIP)
+     int count = 0;
+     if (cudaGetDeviceCount(&count) != cudaSuccess || ordinal < 0 || ordinal >= count) {
+         cudaGetLastError();
+@@ -253,9 +297,31 @@ std::string device_code_error() {
+ #endif
+ }
+ 
++#if defined(STRATA_HYBRID) && defined(STRATA_HIP_ARCHS)
++bool hybrid_compiled_for(const std::string& arch) {
++    const std::string list = STRATA_HIP_ARCHS;
++    size_t a = 0;
++    while (a <= list.size()) {
++        size_t b = list.find(',', a);
++        if (b == std::string::npos) b = list.size();
++        if (!arch.empty() && list.compare(a, b - a, arch) == 0 && b - a == arch.size()) return true;
++        a = b + 1;
++    }
++    return false;
++}
++#endif
++
+ DeviceInfo device_info(int ordinal) {
+     int count = 0;
+     check(cudaGetDeviceCount(&count), "cudaGetDeviceCount");
++#if defined(STRATA_HYBRID)
++    if (const int extra = strata_hybrid_hip_overflow(); extra > 8)
++        throw CudaError("this build supports at most 8 HIP devices (" + std::to_string(extra) + " present)", -1);
++    const int visible = strata_hybrid_device_count();
++    if (count == 0 && visible <= 0)
++        throw CudaError("no CUDA or HIP device is present", -1);
++#else
++    const int visible = count;
+     if (count == 0) {
+ #if defined(STRATA_USE_HIP)
+         throw CudaError(std::string("no HIP device is present; this engine was compiled for ") + STRATA_HIP_ARCHS, -1);
+@@ -263,9 +329,10 @@ DeviceInfo device_info(int ordinal) {
+         throw CudaError("no CUDA device is present; Strata needs an NVIDIA GPU (RTX 20 series or newer)", -1);
+ #endif
+     }
+-    if (ordinal < 0 || ordinal >= count) {
++#endif
++    if (ordinal < 0 || ordinal >= visible) {
+         throw CudaError("device ordinal " + std::to_string(ordinal) + " is out of range (have " +
+-                            std::to_string(count) + ")",
++                            std::to_string(visible) + ")",
+                         -1);
+     }
+     DeviceInfo d;
+@@ -306,6 +373,24 @@ DeviceInfo device_info(int ordinal) {
+     d.arch = base_arch(p.gcnArchName);
+     if (const std::string why = arch_problem(p, ordinal); !why.empty()) throw CudaError(why, -1);
+ #else
++#if defined(STRATA_HYBRID)
++    if (strata_hybrid_is_hip_device(ordinal)) {
++        d.arch = strata_hybrid_arch(ordinal);
++#if defined(STRATA_HIP_ARCHS)
++        if (!hybrid_compiled_for(d.arch))
++            throw CudaError("GPU " + std::to_string(ordinal) + " (" + d.name + ", " + d.arch +
++                                ") is not an architecture this Strata engine was compiled for (" + STRATA_HIP_ARCHS + ")",
++                            -1);
++#endif
++        if (p.warpSize != 32)
++            throw CudaError("GPU " + std::to_string(ordinal) + " (" + d.name + ") runs wave" + std::to_string(p.warpSize) +
++                                "; Strata's HIP kernels need wave32",
++                            -1);
++        d.cc_major = 0;
++        d.cc_minor = 0;
++        return d;
++    }
++#endif
+     // #236: the experimental build (-DSTRATA_EXPERIMENTAL_SM60=ON: Pascal sm_60, Volta sm_70) runs on the cards it
+     // was built for - refusing them below 7.5 there made the flag useless; the release engine keeps 7.5
+ #if defined(STRATA_EXPERIMENTAL_SM60)
+diff --git a/engine/src/core/device_main.cpp b/engine/src/core/device_main.cpp
+index 5e618e6198a..e792d3f1eb8 100644
+--- a/engine/src/core/device_main.cpp
++++ b/engine/src/core/device_main.cpp
+@@ -51,6 +51,10 @@ int main(int argc, char** argv) {
+     //     cannot run: <why>                       (only for a card this binary cannot run)
+     if (list_devices) {
+         const int count = strata::core::device_count();
++        if (count < 0) {
++            std::printf("strata hybrid: %d HIP devices; this build supports 8\n", -count);
++            return 1;
++        }
+         if (count == 0) std::printf("(no GPU device)\n");
+         for (int ordinal = 0; ordinal < count; ++ordinal) {
+             std::string name, detail;
+@@ -71,6 +75,11 @@ int main(int argc, char** argv) {
+ #if defined(STRATA_USE_HIP)
+         std::printf("  HIP arch            %s wave32 (compiled for %s)\n", d.arch.c_str(),
+                     strata::core::compiled_gpu_archs());
++#elif defined(STRATA_HYBRID)
++        if (!d.arch.empty())
++            std::printf("  HIP arch            %s (compiled for %s)\n", d.arch.c_str(), STRATA_HIP_ARCHS);
++        else
++            std::printf("  compute capability  %d.%d   (sm_%d%d)\n", d.cc_major, d.cc_minor, d.cc_major, d.cc_minor);
+ #else
+         std::printf("  compute capability  %d.%d   (sm_%d%d)\n", d.cc_major, d.cc_minor, d.cc_major, d.cc_minor);
+ #endif
+diff --git a/engine/src/core/dflash2.cpp b/engine/src/core/dflash2.cpp
+index 9ba4abe026f..d181d1ef7c2 100644
+--- a/engine/src/core/dflash2.cpp
++++ b/engine/src/core/dflash2.cpp
+@@ -47,6 +47,10 @@
+ #include <vector>
+ #endif  // STRATA_RTX30_CUDA
+ 
++#if defined(STRATA_HYBRID)
++extern "C" int strata_hybrid_is_hip_device(int ordinal);   // cmake/hybrid.cmake; defined in src/core/hybrid_runtime.cpp
++#endif
++
+ namespace strata::core {
+ namespace {
+ 
+@@ -547,6 +551,31 @@ bool Dflash2Drafter::make_streams(std::string& err) {
+         err = std::string("dflash2: stream creation failed: ") + cudaGetErrorString(ce);
+         return false;
+     }
++#elif defined(STRATA_HYBRID)
++    // Hybrid: the drafter takes the defaults of the runtime its card runs on (device 0; the wrapped calls reach it):
++    // CUDA default priority policy on a CUDA primary, the HIP opt-in rule (STRATA_DF2_PRIO=1) on a HIP primary.
++    static const bool hip0 = strata_hybrid_is_hip_device(0) != 0;
++    static const bool hi_prio = [] { const char* e = std::getenv("STRATA_DF2_PRIO");
++        return hip0 ? (e != nullptr && e[0] == '1') : !(e != nullptr && e[0] == '0'); }();
++    if (hi_prio && cudaDeviceGetStreamPriorityRange(&prio_lo, &prio_hi) != cudaSuccess) {
++        (void) cudaGetLastError();
++        prio_lo = prio_hi = 0;
++    }
++    const int dprio = hi_prio ? prio_hi : 0;
++    ce = cudaStreamCreateWithPriority(&cs_, cudaStreamNonBlocking, dprio);
++    if (ce == cudaSuccess) ce = cudaStreamCreateWithPriority(&cs2_, cudaStreamNonBlocking, dprio);
++    if (ce != cudaSuccess) {
++        // #10735, hybrid shape: a HIP-primary hybrid card hits the same ROCm priority-rejection path — fall back cleanly.
++        reset_streams();
++        (void) cudaGetLastError();
++        ce = cudaStreamCreateWithFlags(&cs_, cudaStreamNonBlocking);
++        if (ce == cudaSuccess) ce = cudaStreamCreateWithFlags(&cs2_, cudaStreamNonBlocking);
++    }
++    if (ce != cudaSuccess) {
++        reset_streams();
++        err = std::string("dflash2: stream creation failed: ") + cudaGetErrorString(ce);
++        return false;
++    }
+ #else
+     static const bool hi_prio = [] { const char* e = std::getenv("STRATA_DF2_PRIO"); return !(e && e[0] == '0'); }();
+     if (cudaDeviceGetStreamPriorityRange(&prio_lo, &prio_hi) != cudaSuccess) {
+@@ -1359,6 +1388,9 @@ bool Dflash2Drafter::capture(int n, const float* taps, std::string& err) {
+         // measured: -0.3 ms a round on an RTX 3060, +0.0..0.7 on a Strix Halo (gfx1151), so the HIP builds keep one stream (STRATA_DF2_FORK=1 / 0 overrides)
+ #if defined(STRATA_USE_HIP)
+         static const bool fork_default = false;
++#elif defined(STRATA_HYBRID)
++        // The measured fork gain is a CUDA-side number (+0.0..0.7 ms on a Strix Halo): a hybrid HIP primary keeps one stream.
++        static const bool fork_default = strata_hybrid_is_hip_device(0) == 0;
+ #else
+         static const bool fork_default = true;
+ #endif
+diff --git a/engine/src/core/expert_cache.cpp b/engine/src/core/expert_cache.cpp
+index 4f829d57703..d2c7e08ac41 100644
+--- a/engine/src/core/expert_cache.cpp
++++ b/engine/src/core/expert_cache.cpp
+@@ -35,7 +35,24 @@
+ #define STRATA_EC_NVML_FREE 1
+ #endif
+ 
++#if defined(STRATA_HYBRID)
++extern "C" int strata_hybrid_is_hip_device(int ordinal);
++#endif
++
+ namespace strata::core {
++namespace {
++#if defined(STRATA_USE_HIP)
++bool hip_pageable_staging() { return true; }
++#elif defined(STRATA_HYBRID)
++// A CUDA expert cache DMAs the mapping. A HIP cache copies through one pinned
++// buffer so the driver does not register a fresh piece of the file each fill.
++bool hip_pageable_staging() {
++    int dev = 0;
++    if (cudaGetDevice(&dev) != cudaSuccess) return false;
++    return strata_hybrid_is_hip_device(dev) != 0;
++}
++#endif
++}  // namespace
+ 
+ #if defined(STRATA_EC_NVML_FREE)
+ namespace {
+@@ -588,7 +605,7 @@ bool ExpertCache::grow(int64_t want_bytes, std::string& err) {
+ #endif
+ }
+ 
+-#if defined(STRATA_USE_HIP)
++#if defined(STRATA_USE_HIP) || defined(STRATA_HYBRID)
+ bool ExpertCache::ensure_blocking_staging(std::size_t bytes, std::string& err) {
+     if (bytes <= blocking_staging_bytes_) return true;
+     void* next = nullptr;
+@@ -701,8 +718,8 @@ bool ExpertCache::open(int64_t n_slots, int64_t n_layers, int64_t n_expert, int6
+     n_layers_ = n_layers;
+     n_expert_ = n_expert;
+     blob_ = blob_bytes;
+-#if defined(STRATA_USE_HIP)
+-    if (!ensure_blocking_staging((std::size_t) blob_, err)) {
++#if defined(STRATA_USE_HIP) || defined(STRATA_HYBRID)
++    if (hip_pageable_staging() && !ensure_blocking_staging((std::size_t) blob_, err)) {
+         close();
+         return false;
+     }
+@@ -739,8 +756,8 @@ bool ExpertCache::open_sized(const std::vector<int64_t>& slot_bytes, int64_t n_l
+     blob_ = mx;
+     off_ = std::move(off);
+     guard_ = guard_req_;
+-#if defined(STRATA_USE_HIP)
+-    if (!ensure_blocking_staging((std::size_t) blob_, err)) {
++#if defined(STRATA_USE_HIP) || defined(STRATA_HYBRID)
++    if (hip_pageable_staging() && !ensure_blocking_staging((std::size_t) blob_, err)) {
+         close();
+         return false;
+     }
+@@ -757,7 +774,7 @@ bool ExpertCache::open_sized(const std::vector<int64_t>& slot_bytes, int64_t n_l
+ }
+ 
+ void ExpertCache::close() {
+-#if defined(STRATA_USE_HIP)
++#if defined(STRATA_USE_HIP) || defined(STRATA_HYBRID)
+     if (blocking_staging_) (void) cudaFreeHost(blocking_staging_);
+     blocking_staging_ = nullptr;
+     blocking_staging_bytes_ = 0;
+@@ -933,18 +950,20 @@ bool ExpertCache::fill_slot_blocking(int32_t slot, const uint8_t* host_blob, std
+         err = "ExpertCache::fill_slot_blocking: the host blob is null";
+         return false;
+     }
+-#if defined(STRATA_USE_HIP)
++#if defined(STRATA_USE_HIP) || defined(STRATA_HYBRID)
+     // Bound HIP's pageable-source staging to one expert instead of repeatedly
+     // registering regions of the mmap. The blocking copy completes before reuse.
+-    if (!blocking_staging_ || n > blocking_staging_bytes_) {
+-        err = "ExpertCache::fill_slot_blocking: HIP staging buffer is too small";
+-        return false;
++    // A CUDA cache in a hybrid process leaves the buffer null and copies directly.
++    if (blocking_staging_ != nullptr) {
++        if (n > blocking_staging_bytes_) {
++            err = "ExpertCache::fill_slot_blocking: HIP staging buffer is too small";
++            return false;
++        }
++        std::memcpy(blocking_staging_, host_blob, n);
++        host_blob = blocking_staging_;
+     }
+-    std::memcpy(blocking_staging_, host_blob, n);
+-    cudaError_t e = cudaMemcpy(dst, blocking_staging_, n, cudaMemcpyHostToDevice);
+-#else
+-    cudaError_t e = cudaMemcpy(dst, host_blob, n, cudaMemcpyHostToDevice);
+ #endif
++    cudaError_t e = cudaMemcpy(dst, host_blob, n, cudaMemcpyHostToDevice);
+     if (e == cudaSuccess && n < cap) {
+         e = cudaMemset(dst + n, 0, std::min<size_t>(512, cap - n));
+     }
+diff --git a/engine/src/core/expert_source.cpp b/engine/src/core/expert_source.cpp
+index 2ba64fd6a28..1cffab299e3 100644
+--- a/engine/src/core/expert_source.cpp
++++ b/engine/src/core/expert_source.cpp
+@@ -62,6 +62,11 @@
+ #include <utility>
+ #include <vector>
+ 
++#if defined(STRATA_HYBRID)
++extern "C" int strata_hip_map_host(void* host, size_t bytes, void** devs, int cap);
++extern "C" int strata_hip_unmap_host(void* host);
++#endif
++
+ #if defined(_WIN32)
+ #define WIN32_LEAN_AND_MEAN
+ #ifndef NOMINMAX
+@@ -1739,6 +1744,17 @@ void FileExpertSource::close() {
+     ram_stop();
+     io_stop();
+     inputs_.clear();
++#if defined(STRATA_HYBRID)
++    // Drop every helper's view before CUDA unregisters the same pages.
++    {
++        bool mapped = false;
++        for (const uint8_t* p : complement_apu_) mapped = mapped || p != nullptr;
++        if (mapped) {
++            if (complement_host_ != nullptr) strata_hip_unmap_host((void*) complement_host_);
++            for (const uint8_t*& slot : complement_apu_) slot = nullptr;
++        }
++    }
++#endif
+     if (complement_arena_ != nullptr) {
+         if (complement_pinned_ && !complement_registered_) (void) cudaFreeHost(complement_arena_);
+         else {
+@@ -1764,6 +1780,9 @@ void FileExpertSource::close() {
+     complement_arena_ = nullptr;
+     complement_host_ = nullptr;
+     complement_device_ = nullptr;
++#if defined(STRATA_HYBRID)
++    for (const uint8_t*& slot : complement_apu_) slot = nullptr;
++#endif
+     complement_bytes_ = 0;
+     complement_offsets_.clear();
+     complement_pinned_ = false;
+@@ -5257,6 +5276,28 @@ bool FileExpertSource::pin_cache_complement(
+         std::fprintf(stderr, "FileExpertSource: %zu verified additional-GPU experts remain on the mmap fallback\n",
+                      additional_gpu_pairs.size());
+     }
++#if defined(STRATA_HYBRID)
++    if (complement_pinned_ && complement_pin_limit_ > 0 && complement_host_ != nullptr) {
++        void* devs[kHybridHip] = {};
++        const int rc = strata_hip_map_host((void*) complement_host_, (size_t) complement_pin_limit_, devs, kHybridHip);
++        int mapped = 0;
++        if (rc == 0) {
++            for (int i = 0; i < kHybridHip; ++i) {
++                complement_apu_[i] = (const uint8_t*) devs[i];
++                if (devs[i] != nullptr) ++mapped;
++            }
++        }
++        if (mapped > 0) {
++            std::fprintf(stderr, "FileExpertSource: the HIP helper reads the pinned experts in place (%.2f GiB)\n",
++                         (double) complement_pin_limit_ / 1073741824.0);
++        } else {
++            for (const uint8_t*& slot : complement_apu_) slot = nullptr;
++            std::fprintf(stderr,
++                         "FileExpertSource: the pinned experts stay on the CPU (the HIP helper could not map them, %d)\n",
++                         rc);
++        }
++    }
++#endif
+     std::fflush(stderr);
+     return true;
+ }
+@@ -5749,6 +5790,19 @@ const uint8_t* FileExpertSource::device_alias(int64_t layer, int64_t expert) con
+     return complement_device_ + (size_t) complement_offsets_[index];
+ }
+ 
++#if defined(STRATA_HYBRID)
++const uint8_t* FileExpertSource::apu_blob(int hip_index, int64_t layer, int64_t expert) const {
++    if (hip_index < 0 || hip_index >= kHybridHip) return nullptr;
++    const uint8_t* base = complement_apu_[hip_index];
++    if (base == nullptr || !pinned(layer, expert)) return nullptr;
++    const size_t index = (size_t) layer * (size_t) n_expert_ + (size_t) expert;
++    // An exchange lives outside the mapped pin. The CPU keeps that row.
++    if (exchange_storage_.active()) return nullptr;
++    if (!soft_in_.empty() && soft_in_[index] != SIZE_MAX) return nullptr;
++    return base + (size_t) complement_offsets_[index];
++}
++#endif
++
+ bool FileExpertSource::pcie_layer(int64_t layer) const {
+     if (complement_ready_ && complement_pinned_ && complement_device_ != nullptr)
+         return layer >= 0 && layer < n_layers_;
+@@ -5836,10 +5890,17 @@ void expert_pool_dispatch(void* user, const float* x_f, const int32_t* ids, cons
+                 ? d.host_res[(size_t) d.layers * (size_t) d.n_expert + (size_t) ids[i]] >= 0
+                 : d.is_hit[(size_t) i] != 0) ? 0 : -1;
+         static thread_local std::string remote_error;
+-        for (int r = 0; r < d.remote_count; ++r)
++        for (int r = 0; r < d.remote_count; ++r) {
+             if (!d.remote[r]->begin(d.layers, x_f, ids, 1, k, kind, d.host_res, remote_error)) {
+                 d.failed = true; d.fail = remote_error.c_str(); d.fail_layer = d.layers; return;
+             }
++#if defined(STRATA_HYBRID)
++            // A row the first helper can read in place is its row (the multi-window path has marked these kind 2
++            // since 0.1.39); a second HIP device does not take it.  Default builds keep the kind begin() left.
++            for (int64_t i = 0; i < k; ++i)
++                if (d.remote[r]->owns(i)) kind[i] = 2;
++#endif
++        }
+     }
+ 
+     for (int64_t i = 0; i < k; ++i) {
+@@ -6003,7 +6064,11 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
+         // helper experts per layer-window moved to PCIe, 59 ms per window against 34 ms)
+         auto helper_holds = [&](int32_t e) {
+             for (int r = 0; r < d.remote_count; ++r)
++#if defined(STRATA_HYBRID)
++                if (d.remote[r]->claims(d.layers, e)) return true;
++#else
+                 if (d.remote[r]->holds(d.layers, e)) return true;
++#endif
+             return false;
+         };
+         for (int64_t i = 0; i < n; ++i) {
+diff --git a/engine/src/core/hip_api.h b/engine/src/core/hip_api.h
+new file mode 100644
+index 00000000000..7bd844806e0
+--- /dev/null
++++ b/engine/src/core/hip_api.h
+@@ -0,0 +1,103 @@
++#pragma once
++// HIP runtime entry points. The CUDA wrappers call these so the two
++// platform headers never land in one translation unit.
++#include <stddef.h>
++#include <stdint.h>
++
++#ifdef __cplusplus
++extern "C" {
++#endif
++
++struct HhDevice {
++    char name[256];
++    char arch[64];
++    size_t total_mem;
++    size_t shared_mem;
++    int warp;
++    int sms;
++    int max_threads;
++    int clock_khz;
++    int l2;
++    int integrated;
++    int pci_bus;
++    int pci_dev;
++};
++
++int hh_device_count(void);
++int hh_devices(struct HhDevice* out, int cap);
++int hh_get_device(int* index);
++int hh_set_device(int index);
++int hh_set_device_flags(unsigned flags);
++int hh_sync(void);
++int hh_malloc(void** p, size_t n);
++int hh_free(void* p);
++int hh_host_malloc(void** p, size_t n, unsigned int flags);
++int hh_host_free(void* p);
++int hh_host_register(void* p, size_t n, unsigned int flags);
++int hh_host_unregister(void* p);
++int hh_host_device_pointer(void** dev, void* host, unsigned int flags);
++int hh_memcpy(void* dst, const void* src, size_t n, int kind);
++int hh_memcpy_async(void* dst, const void* src, size_t n, int kind, void* stream);
++int hh_memcpy_2d_async(void* dst, size_t dp, const void* src, size_t sp, size_t w, size_t h, int kind, void* stream);
++int hh_memset(void* p, int v, size_t n);
++int hh_memset_async(void* p, int v, size_t n, void* stream);
++int hh_mem_info(size_t* free_b, size_t* total_b);
++int hh_launch(void* fn, unsigned gx, unsigned gy, unsigned gz, unsigned bx, unsigned by, unsigned bz, void** args,
++              size_t shared, void* stream);
++int hh_launch_host(void* stream, void (*fn)(void*), void* data);
++int hh_stream_create(void** s, unsigned int flags, int priority, int with_priority);
++int hh_stream_destroy(void* s);
++int hh_stream_sync(void* s);
++int hh_stream_query(void* s);
++int hh_stream_begin_capture(void* s, int mode);
++int hh_stream_end_capture(void* s, void** graph);
++int hh_stream_is_capturing(void* s, int* status);
++int hh_stream_capture_info(void* s, int* status, unsigned long long* id, void** graph, const void*** deps, size_t* ndeps);
++int hh_stream_wait_event(void* s, void* event, unsigned int flags);
++int hh_event_create(void** ev, unsigned int flags, int with_flags);
++int hh_event_destroy(void* ev);
++int hh_event_record(void* ev, void* s);
++int hh_event_sync(void* ev);
++int hh_event_query(void* ev);
++int hh_event_elapsed(float* ms, void* a, void* b);
++int hh_graph_destroy(void* g);
++int hh_graph_exec_destroy(void* g);
++int hh_graph_instantiate(void** exec, void* graph, unsigned long long flags);
++int hh_graph_launch(void* exec, void* s);
++int hh_graph_upload(void* exec, void* s);
++int hh_graph_nodes(void* g, void** nodes, size_t* n);
++int hh_graph_edges(void* g, void** from, void** to, size_t* n);
++int hh_graph_node_type(void* node, int* type);
++int hh_graph_kernel_params(void* node, void** fn, unsigned* gx, unsigned* gy, unsigned* gz, unsigned* bx, unsigned* by,
++                           unsigned* bz, unsigned* shared, void*** kparams, void*** extra);
++int hh_func_attrs(void* fn, size_t* shared, size_t* cnst, size_t* local, int* max_threads, int* regs, int* ptx, int* binary,
++                  int* cache_ca, int* max_dynamic, int* carveout);
++int hh_func_set_attr(void* fn, int attr, int value);
++int hh_symbol_address(void** dev, const void* symbol);
++int hh_device_attr(int* value, int attr, int index);
++int hh_stream_priority_range(int* least, int* greatest);
++int hh_driver_version(int* v);
++int hh_runtime_version(int* v);
++int hh_last_error(void);
++int hh_peek_error(void);
++const char* hh_error_string(int e);
++int hh_occupancy(int* blocks, void* fn, int block, size_t smem, unsigned int flags);
++
++#ifndef STRATA_HYBRID_NO_BLAS
++int hh_blas_create(void** h);
++int hh_blas_destroy(void* h);
++int hh_blas_set_stream(void* h, void* s);
++int hh_blas_set_math(void* h, int mode);
++int hh_blas_set_workspace(void* h, void* workspace, size_t bytes);
++int hh_blas_sgemm(void* h, int ta, int tb, int m, int n, int k, const float* alpha, const float* A, int lda, const float* B,
++                  int ldb, const float* beta, float* C, int ldc);
++int hh_blas_gemm_ex(void* h, int ta, int tb, int m, int n, int k, const void* alpha, const void* A, int at, int lda,
++                    const void* B, int bt, int ldb, const void* beta, void* C, int ct, int ldc, int compute, int algo);
++int hh_blas_gemm_strided(void* h, int ta, int tb, int m, int n, int k, const void* alpha, const void* A, int at, int lda,
++                         long long stride_a, const void* B, int bt, int ldb, long long stride_b, const void* beta, void* C,
++                         int ct, int ldc, long long stride_c, int batch, int compute, int algo);
++#endif
++
++#ifdef __cplusplus
++}
++#endif
+diff --git a/engine/src/core/hybrid_hip.cpp b/engine/src/core/hybrid_hip.cpp
+new file mode 100644
+index 00000000000..f582d6a3f7c
+--- /dev/null
++++ b/engine/src/core/hybrid_hip.cpp
+@@ -0,0 +1,336 @@
++#ifndef __HIP_PLATFORM_AMD__
++#define __HIP_PLATFORM_AMD__ 1
++#endif
++#include "hip_api.h"
++
++#include <hip/hip_runtime_api.h>
++#ifndef STRATA_HYBRID_NO_BLAS
++#include <hipblas/hipblas.h>
++#endif
++
++#include <cstdio>
++#include <cstring>
++
++static int E(hipError_t e) { return (int) e; }
++
++int hh_device_count(void) {
++    int n = 0;
++    if (hipGetDeviceCount(&n) != hipSuccess || n < 0) {
++        (void) hipGetLastError();
++        return 0;
++    }
++    return n;
++}
++
++int hh_devices(HhDevice* out, int cap) {
++    int n = hh_device_count();
++    if (n > cap) n = cap;
++    for (int i = 0; i < n; ++i) {
++        hipDeviceProp_t p{};
++        std::memset(&out[i], 0, sizeof out[i]);
++        if (hipGetDeviceProperties(&p, i) != hipSuccess) continue;
++        std::snprintf(out[i].name, sizeof out[i].name, "%s", p.name);
++        std::snprintf(out[i].arch, sizeof out[i].arch, "%s", p.gcnArchName);
++        char* colon = std::strchr(out[i].arch, ':');
++        if (colon != nullptr) *colon = 0;
++        out[i].total_mem = p.totalGlobalMem;
++        out[i].shared_mem = p.sharedMemPerBlock;
++        out[i].warp = p.warpSize;
++        out[i].sms = p.multiProcessorCount;
++        out[i].max_threads = p.maxThreadsPerBlock;
++        out[i].clock_khz = p.clockRate;
++        out[i].l2 = (int) p.l2CacheSize;
++        out[i].integrated = p.integrated;
++        out[i].pci_bus = p.pciBusID;
++        out[i].pci_dev = p.pciDeviceID;
++    }
++    return n;
++}
++
++int hh_get_device(int* index) {
++    if (index == nullptr) return 1;
++    return E(hipGetDevice(index));
++}
++
++int hh_set_device(int index) {
++    if (index < 0) return 1;
++    return E(hipSetDevice(index));
++}
++int hh_set_device_flags(unsigned flags) {
++    // A context that already exists returns hipErrorSetOnActiveProcess. The
++    // flags are a hint; MapHost is already the ROCm default.
++    if (hipSetDeviceFlags(flags) != hipSuccess) (void) hipGetLastError();
++    return 0;
++}
++int hh_sync(void) { return E(hipDeviceSynchronize()); }
++int hh_malloc(void** p, size_t n) { return E(hipMalloc(p, n)); }
++int hh_free(void* p) { return E(hipFree(p)); }
++int hh_host_malloc(void** p, size_t n, unsigned flags) { return E(hipHostMalloc(p, n, flags)); }
++int hh_host_free(void* p) { return E(hipFreeHost(p)); }
++int hh_host_register(void* p, size_t n, unsigned flags) { return E(hipHostRegister(p, n, flags)); }
++int hh_host_unregister(void* p) { return E(hipHostUnregister(p)); }
++int hh_host_device_pointer(void** dev, void* host, unsigned flags) { return E(hipHostGetDevicePointer(dev, host, flags)); }
++int hh_memcpy(void* dst, const void* src, size_t n, int kind) {
++    return E(hipMemcpy(dst, src, n, (hipMemcpyKind) kind));
++}
++int hh_memcpy_async(void* dst, const void* src, size_t n, int kind, void* stream) {
++    return E(hipMemcpyAsync(dst, src, n, (hipMemcpyKind) kind, (hipStream_t) stream));
++}
++int hh_memcpy_2d_async(void* dst, size_t dp, const void* src, size_t sp, size_t w, size_t h, int kind, void* stream) {
++    return E(hipMemcpy2DAsync(dst, dp, src, sp, w, h, (hipMemcpyKind) kind, (hipStream_t) stream));
++}
++int hh_memset(void* p, int v, size_t n) { return E(hipMemset(p, v, n)); }
++int hh_memset_async(void* p, int v, size_t n, void* stream) { return E(hipMemsetAsync(p, v, n, (hipStream_t) stream)); }
++int hh_mem_info(size_t* free_b, size_t* total_b) { return E(hipMemGetInfo(free_b, total_b)); }
++
++int hh_launch(void* fn, unsigned gx, unsigned gy, unsigned gz, unsigned bx, unsigned by, unsigned bz, void** args,
++              size_t shared, void* stream) {
++    hipError_t e = hipLaunchKernel(fn, dim3(gx, gy, gz), dim3(bx, by, bz), args, shared, (hipStream_t) stream);
++    if (e != hipSuccess)
++        std::fprintf(stderr, "strata hybrid: hipLaunchKernel %p -> %s\n", fn, hipGetErrorString(e));
++    return E(e);
++}
++int hh_launch_host(void* stream, void (*fn)(void*), void* data) {
++    return E(hipLaunchHostFunc((hipStream_t) stream, (hipHostFn_t) fn, data));
++}
++int hh_stream_create(void** s, unsigned flags, int priority, int with_priority) {
++    hipStream_t stream = nullptr;
++    hipError_t e = with_priority ? hipStreamCreateWithPriority(&stream, flags, priority)
++                                 : (flags ? hipStreamCreateWithFlags(&stream, flags) : hipStreamCreate(&stream));
++    if (e == hipSuccess && s != nullptr) *s = stream;
++    return E(e);
++}
++int hh_stream_destroy(void* s) { return E(hipStreamDestroy((hipStream_t) s)); }
++int hh_stream_sync(void* s) { return E(hipStreamSynchronize((hipStream_t) s)); }
++int hh_stream_query(void* s) { return E(hipStreamQuery((hipStream_t) s)); }
++int hh_stream_begin_capture(void* s, int mode) {
++    return E(hipStreamBeginCapture((hipStream_t) s, (hipStreamCaptureMode) mode));
++}
++int hh_stream_end_capture(void* s, void** graph) {
++    return E(hipStreamEndCapture((hipStream_t) s, (hipGraph_t*) graph));
++}
++int hh_stream_is_capturing(void* s, int* status) {
++    return E(hipStreamIsCapturing((hipStream_t) s, (hipStreamCaptureStatus*) status));
++}
++int hh_stream_capture_info(void* s, int* status, unsigned long long* id, void** graph, const void*** deps, size_t* ndeps) {
++    return E(hipStreamGetCaptureInfo_v2((hipStream_t) s, (hipStreamCaptureStatus*) status, id, (hipGraph_t*) graph,
++                                        (const hipGraphNode_t**) deps, ndeps));
++}
++int hh_stream_wait_event(void* s, void* event, unsigned flags) {
++    return E(hipStreamWaitEvent((hipStream_t) s, (hipEvent_t) event, flags));
++}
++int hh_event_create(void** ev, unsigned flags, int with_flags) {
++    hipEvent_t e = nullptr;
++    hipError_t err = with_flags ? hipEventCreateWithFlags(&e, flags) : hipEventCreate(&e);
++    if (err == hipSuccess && ev != nullptr) *ev = e;
++    return E(err);
++}
++int hh_event_destroy(void* ev) { return E(hipEventDestroy((hipEvent_t) ev)); }
++int hh_event_record(void* ev, void* s) { return E(hipEventRecord((hipEvent_t) ev, (hipStream_t) s)); }
++int hh_event_sync(void* ev) { return E(hipEventSynchronize((hipEvent_t) ev)); }
++int hh_event_query(void* ev) { return E(hipEventQuery((hipEvent_t) ev)); }
++int hh_event_elapsed(float* ms, void* a, void* b) { return E(hipEventElapsedTime(ms, (hipEvent_t) a, (hipEvent_t) b)); }
++int hh_graph_destroy(void* g) { return E(hipGraphDestroy((hipGraph_t) g)); }
++int hh_graph_exec_destroy(void* g) { return E(hipGraphExecDestroy((hipGraphExec_t) g)); }
++int hh_graph_instantiate(void** exec, void* graph, unsigned long long flags) {
++    return E(hipGraphInstantiateWithFlags((hipGraphExec_t*) exec, (hipGraph_t) graph, flags));
++}
++int hh_graph_launch(void* exec, void* s) { return E(hipGraphLaunch((hipGraphExec_t) exec, (hipStream_t) s)); }
++int hh_graph_upload(void* exec, void* s) { return E(hipGraphUpload((hipGraphExec_t) exec, (hipStream_t) s)); }
++int hh_graph_nodes(void* g, void** nodes, size_t* n) {
++    return E(hipGraphGetNodes((hipGraph_t) g, (hipGraphNode_t*) nodes, n));
++}
++int hh_graph_edges(void* g, void** from, void** to, size_t* n) {
++    return E(hipGraphGetEdges((hipGraph_t) g, (hipGraphNode_t*) from, (hipGraphNode_t*) to, n));
++}
++int hh_graph_node_type(void* node, int* type) {
++    return E(hipGraphNodeGetType((hipGraphNode_t) node, (hipGraphNodeType*) type));
++}
++int hh_graph_kernel_params(void* node, void** fn, unsigned* gx, unsigned* gy, unsigned* gz, unsigned* bx, unsigned* by,
++                           unsigned* bz, unsigned* shared, void*** kparams, void*** extra) {
++    hipKernelNodeParams p{};
++    hipError_t e = hipGraphKernelNodeGetParams((hipGraphNode_t) node, &p);
++    if (e != hipSuccess) return E(e);
++    if (fn) *fn = p.func;
++    if (gx) *gx = p.gridDim.x;
++    if (gy) *gy = p.gridDim.y;
++    if (gz) *gz = p.gridDim.z;
++    if (bx) *bx = p.blockDim.x;
++    if (by) *by = p.blockDim.y;
++    if (bz) *bz = p.blockDim.z;
++    if (shared) *shared = p.sharedMemBytes;
++    if (kparams) *kparams = p.kernelParams;
++    if (extra) *extra = p.extra;
++    return 0;
++}
++int hh_func_attrs(void* fn, size_t* shared, size_t* cnst, size_t* local, int* max_threads, int* regs, int* ptx, int* binary,
++                  int* cache_ca, int* max_dynamic, int* carveout) {
++    hipFuncAttributes a{};
++    hipError_t e = hipFuncGetAttributes(&a, fn);
++    if (e != hipSuccess) return E(e);
++    if (shared) *shared = a.sharedSizeBytes;
++    if (cnst) *cnst = a.constSizeBytes;
++    if (local) *local = a.localSizeBytes;
++    if (max_threads) *max_threads = a.maxThreadsPerBlock;
++    if (regs) *regs = a.numRegs;
++    if (ptx) *ptx = a.ptxVersion;
++    if (binary) *binary = a.binaryVersion;
++    if (cache_ca) *cache_ca = a.cacheModeCA;
++    if (max_dynamic) *max_dynamic = a.maxDynamicSharedSizeBytes;
++    if (carveout) *carveout = a.preferredShmemCarveout;
++    return 0;
++}
++int hh_func_set_attr(void* fn, int attr, int value) {
++    return E(hipFuncSetAttribute(fn, (hipFuncAttribute) attr, value));
++}
++int hh_symbol_address(void** dev, const void* symbol) { return E(hipGetSymbolAddress(dev, symbol)); }
++// CUDA cudaDeviceAttr and HIP hipDeviceAttribute_t use different numbers.
++// The live host is nvcc, so it passes the CUDA numbers. Casting one onto
++// the other makes hipDeviceGetAttribute fail (CUDA 97) or answer a
++// different question (CUDA 16 is HIP's Integrated, not the SM count).
++static bool cuda_attr_to_hip(int cuda_attr, hipDeviceAttribute_t* out) {
++    switch (cuda_attr) {
++    case 1: *out = hipDeviceAttributeMaxThreadsPerBlock; return true;             // MaxThreadsPerBlock
++    case 2: *out = hipDeviceAttributeMaxBlockDimX; return true;                   // MaxBlockDimX
++    case 3: *out = hipDeviceAttributeMaxBlockDimY; return true;                   // MaxBlockDimY
++    case 4: *out = hipDeviceAttributeMaxBlockDimZ; return true;                   // MaxBlockDimZ
++    case 5: *out = hipDeviceAttributeMaxGridDimX; return true;                    // MaxGridDimX
++    case 6: *out = hipDeviceAttributeMaxGridDimY; return true;                    // MaxGridDimY
++    case 7: *out = hipDeviceAttributeMaxGridDimZ; return true;                    // MaxGridDimZ
++    case 8: *out = hipDeviceAttributeMaxSharedMemoryPerBlock; return true;        // MaxSharedMemoryPerBlock
++    case 9: *out = hipDeviceAttributeTotalConstantMemory; return true;            // TotalConstantMemory
++    case 10: *out = hipDeviceAttributeWarpSize; return true;                      // WarpSize
++    case 12: *out = hipDeviceAttributeMaxRegistersPerBlock; return true;          // MaxRegistersPerBlock
++    case 13: *out = hipDeviceAttributeClockRate; return true;                     // ClockRate
++    case 16: *out = hipDeviceAttributeMultiprocessorCount; return true;           // MultiProcessorCount
++    case 17: *out = hipDeviceAttributeKernelExecTimeout; return true;             // KernelExecTimeout
++    case 18: *out = hipDeviceAttributeIntegrated; return true;                    // Integrated
++    case 19: *out = hipDeviceAttributeCanMapHostMemory; return true;              // CanMapHostMemory
++    case 20: *out = hipDeviceAttributeComputeMode; return true;                   // ComputeMode
++    case 36: *out = hipDeviceAttributeMemoryClockRate; return true;               // MemoryClockRate
++    case 37: *out = hipDeviceAttributeMemoryBusWidth; return true;                // GlobalMemoryBusWidth
++    case 38: *out = hipDeviceAttributeL2CacheSize; return true;                   // L2CacheSize
++    case 39: *out = hipDeviceAttributeMaxThreadsPerMultiProcessor; return true;   // MaxThreadsPerMultiProcessor
++    case 40: *out = hipDeviceAttributeAsyncEngineCount; return true;              // AsyncEngineCount
++    case 81: *out = hipDeviceAttributeSharedMemPerMultiprocessor; return true;    // MaxSharedMemoryPerMultiprocessor
++    case 82: *out = hipDeviceAttributeMaxRegistersPerMultiprocessor; return true; // MaxRegistersPerMultiprocessor
++    case 95: *out = hipDeviceAttributeCooperativeLaunch; return true;             // CooperativeLaunch
++    case 97: *out = hipDeviceAttributeSharedMemPerBlockOptin; return true;        // MaxSharedMemoryPerBlockOptin
++    default: return false;
++    }
++}
++int hh_device_attr(int* value, int attr, int index) {
++    if (value == nullptr) return 1;
++    // CUDA 75/76 are compute capability. ROCm answers with the ISA version.
++    if (attr == 75 || attr == 76) {
++        *value = 0;
++        return 0;
++    }
++    hipDeviceAttribute_t hip_attr{};
++    if (!cuda_attr_to_hip(attr, &hip_attr)) return 1;
++    return E(hipDeviceGetAttribute(value, hip_attr, index));
++}
++int hh_stream_priority_range(int* least, int* greatest) { return E(hipDeviceGetStreamPriorityRange(least, greatest)); }
++int hh_driver_version(int* v) { return E(hipDriverGetVersion(v)); }
++int hh_runtime_version(int* v) { return E(hipRuntimeGetVersion(v)); }
++int hh_last_error(void) { return E(hipGetLastError()); }
++int hh_peek_error(void) { return E(hipPeekAtLastError()); }
++const char* hh_error_string(int e) { return hipGetErrorString((hipError_t) e); }
++int hh_occupancy(int* blocks, void* fn, int block, size_t smem, unsigned flags) {
++    return E(hipOccupancyMaxActiveBlocksPerMultiprocessorWithFlags(blocks, fn, block, smem, flags));
++}
++
++#ifndef STRATA_HYBRID_NO_BLAS
++// The ints returned below are cublasStatus_t. hipBLAS numbers the same names differently.
++// CUDA ops are 0/1/2. Anything else, including conjugate (3), is not a hipBLAS op.
++static bool hip_op(int op, hipblasOperation_t* out) {
++    switch (op) {
++    case 0: *out = HIPBLAS_OP_N; return true;
++    case 1: *out = HIPBLAS_OP_T; return true;
++    case 2: *out = HIPBLAS_OP_C; return true;
++    default: return false;
++    }
++}
++// cuBLAS 4 is BF16x9 emulation and 8 is FP64 fixed-point emulation. hipBLAS has
++// neither. 16 is a flag or-ed onto a mode; hipBLAS can say disallow-reduction
++// only as its own mode, so a combined value fails instead of becoming default.
++static bool hip_math(int mode, hipblasMath_t* out) {
++    switch (mode) {
++    case 0: *out = HIPBLAS_DEFAULT_MATH; return true;
++    case 1: *out = HIPBLAS_TENSOR_OP_MATH; return true;
++    case 2: *out = HIPBLAS_PEDANTIC_MATH; return true;
++    case 3: *out = HIPBLAS_TF32_TENSOR_OP_MATH; return true;
++    case 16: *out = HIPBLAS_MATH_DISALLOW_REDUCED_PRECISION_REDUCTION; return true;
++    default: return false;
++    }
++}
++// cuBLAS compute types start at 64 (cublas_api.h). hipBLAS numbers the same names from 0
++// (hipblas-common.h, 7.2.4: HIPBLAS_COMPUTE_32F is 2, CUBLAS_COMPUTE_32F is 68).
++static bool hip_compute(int compute, hipblasComputeType_t* out) {
++    switch (compute) {
++    case 64: *out = HIPBLAS_COMPUTE_16F; return true;
++    case 65: *out = HIPBLAS_COMPUTE_16F_PEDANTIC; return true;
++    case 68: *out = HIPBLAS_COMPUTE_32F; return true;
++    case 69: *out = HIPBLAS_COMPUTE_32F_PEDANTIC; return true;
++    case 70: *out = HIPBLAS_COMPUTE_64F; return true;
++    case 71: *out = HIPBLAS_COMPUTE_64F_PEDANTIC; return true;
++    case 72: *out = HIPBLAS_COMPUTE_32I; return true;
++    case 73: *out = HIPBLAS_COMPUTE_32I_PEDANTIC; return true;
++    case 74: *out = HIPBLAS_COMPUTE_32F_FAST_16F; return true;
++    case 75: *out = HIPBLAS_COMPUTE_32F_FAST_16BF; return true;
++    case 77: *out = HIPBLAS_COMPUTE_32F_FAST_TF32; return true;
++    default: return false;
++    }
++}
++static int cublas_status(hipblasStatus_t s) {
++    switch (s) {
++    case HIPBLAS_STATUS_SUCCESS: return 0;
++    case HIPBLAS_STATUS_NOT_INITIALIZED: return 1;
++    case HIPBLAS_STATUS_ALLOC_FAILED: return 3;
++    case HIPBLAS_STATUS_INVALID_VALUE: return 7;
++    case HIPBLAS_STATUS_ARCH_MISMATCH: return 8;
++    case HIPBLAS_STATUS_MAPPING_ERROR: return 11;
++    case HIPBLAS_STATUS_EXECUTION_FAILED: return 13;
++    case HIPBLAS_STATUS_INTERNAL_ERROR: return 14;
++    case HIPBLAS_STATUS_NOT_SUPPORTED: return 15;
++    default: return 7;
++    }
++}
++int hh_blas_create(void** h) { return cublas_status(hipblasCreate((hipblasHandle_t*) h)); }
++int hh_blas_destroy(void* h) { return cublas_status(hipblasDestroy((hipblasHandle_t) h)); }
++int hh_blas_set_stream(void* h, void* s) { return cublas_status(hipblasSetStream((hipblasHandle_t) h, (hipStream_t) s)); }
++int hh_blas_set_math(void* h, int mode) {
++    hipblasMath_t math{};
++    if (!hip_math(mode, &math)) return 7;
++    return cublas_status(hipblasSetMathMode((hipblasHandle_t) h, math));
++}
++int hh_blas_set_workspace(void* h, void* workspace, size_t bytes) {
++    return cublas_status(hipblasSetWorkspace((hipblasHandle_t) h, workspace, bytes));
++}
++int hh_blas_sgemm(void* h, int ta, int tb, int m, int n, int k, const float* alpha, const float* A, int lda, const float* B,
++                  int ldb, const float* beta, float* C, int ldc) {
++    hipblasOperation_t oa, ob;
++    if (!hip_op(ta, &oa) || !hip_op(tb, &ob)) return 7;
++    return cublas_status(hipblasSgemm((hipblasHandle_t) h, oa, ob, m, n, k, alpha, A, lda, B, ldb, beta, C, ldc));
++}
++int hh_blas_gemm_ex(void* h, int ta, int tb, int m, int n, int k, const void* alpha, const void* A, int at, int lda,
++                    const void* B, int bt, int ldb, const void* beta, void* C, int ct, int ldc, int compute, int algo) {
++    (void) algo;
++    hipblasOperation_t oa, ob;
++    hipblasComputeType_t ctype{};
++    if (!hip_op(ta, &oa) || !hip_op(tb, &ob) || !hip_compute(compute, &ctype)) return 7;
++    return cublas_status(hipblasGemmEx((hipblasHandle_t) h, oa, ob, m, n, k, alpha, A, (hipDataType) at, lda, B,
++                                       (hipDataType) bt, ldb, beta, C, (hipDataType) ct, ldc, ctype, HIPBLAS_GEMM_DEFAULT));
++}
++int hh_blas_gemm_strided(void* h, int ta, int tb, int m, int n, int k, const void* alpha, const void* A, int at, int lda,
++                         long long stride_a, const void* B, int bt, int ldb, long long stride_b, const void* beta, void* C,
++                         int ct, int ldc, long long stride_c, int batch, int compute, int algo) {
++    (void) algo;
++    hipblasOperation_t oa, ob;
++    hipblasComputeType_t ctype{};
++    if (!hip_op(ta, &oa) || !hip_op(tb, &ob) || !hip_compute(compute, &ctype)) return 7;
++    return cublas_status(hipblasGemmStridedBatchedEx(
++        (hipblasHandle_t) h, oa, ob, m, n, k, alpha, A, (hipDataType) at, lda, stride_a, B, (hipDataType) bt, ldb,
++        stride_b, beta, C, (hipDataType) ct, ldc, stride_c, batch, ctype, HIPBLAS_GEMM_DEFAULT));
++}
++#endif
+diff --git a/engine/src/core/hybrid_runtime.cpp b/engine/src/core/hybrid_runtime.cpp
+new file mode 100644
+index 00000000000..8b826c74694
+--- /dev/null
++++ b/engine/src/core/hybrid_runtime.cpp
+@@ -0,0 +1,996 @@
++// CUDA host path. Ordinals past the CUDA devices are HIP. hybrid_hip.cpp owns
++// those calls. A hybrid ordinal must not be passed to hipSetDevice.
++#include <cuda_runtime.h>
++
++#include <cublas_v2.h>
++
++#include "hip_api.h"
++
++#include <dlfcn.h>
++
++#include <cstdint>
++#include <cstdio>
++#include <cstdlib>
++#include <cstring>
++#include <mutex>
++#include <string>
++#include <unordered_set>
++#include <vector>
++
++// CUDA 13 dropped the versioned cudart symbols and carries the _v2/_v3
++// signatures under the plain names. The shim pairs and the --wrap list in
++// cmake/hybrid.cmake flip on the same switch; the CUDA-side callers follow
++// the same idiom already used in src/core/verify.cpp.
++#if CUDART_VERSION >= 13000
++#define strata_real_getDeviceProperties __real_cudaGetDeviceProperties
++#define strata_wrap_getDeviceProperties __wrap_cudaGetDeviceProperties
++#define strata_real_graphGetEdges __real_cudaGraphGetEdges
++#define strata_wrap_graphGetEdges __wrap_cudaGraphGetEdges
++#define strata_real_streamGetCaptureInfo __real_cudaStreamGetCaptureInfo
++#define strata_wrap_streamGetCaptureInfo __wrap_cudaStreamGetCaptureInfo
++#else
++#define strata_real_getDeviceProperties __real_cudaGetDeviceProperties_v2
++#define strata_wrap_getDeviceProperties __wrap_cudaGetDeviceProperties_v2
++#define strata_real_graphGetEdges __real_cudaGraphGetEdges_v2
++#define strata_wrap_graphGetEdges __wrap_cudaGraphGetEdges_v2
++#define strata_real_streamGetCaptureInfo __real_cudaStreamGetCaptureInfo_v3
++#define strata_wrap_streamGetCaptureInfo __wrap_cudaStreamGetCaptureInfo_v3
++#endif
++
++extern "C" __attribute__((tls_model("initial-exec"))) thread_local int strata_hybrid_on_hip;
++
++namespace {
++
++struct Interval {
++    uintptr_t base;
++    uintptr_t end;
++    int hip_index;
++};
++
++int g_cuda_count = 0;
++int g_hip_count = 0;
++int g_hip_overflow = 0;
++std::string g_hip_arch[8];
++std::string g_hip_name[8];
++std::once_flag g_once;
++thread_local int g_device = 0;
++thread_local dim3 g_grid{};
++thread_local dim3 g_block{};
++thread_local size_t g_shared = 0;
++thread_local cudaStream_t g_stream = nullptr;
++thread_local bool g_have_cfg = false;
++
++std::mutex g_mu;
++std::vector<Interval> g_hip_mem;
++std::unordered_set<void*> g_hip_host;
++std::unordered_set<void*> g_hip_stream;
++std::unordered_set<void*> g_hip_event;
++std::unordered_set<void*> g_hip_graph;
++std::unordered_set<void*> g_hip_exec;
++std::unordered_set<void*> g_hip_blas;
++
++cudaError_t Ce(int e) { return static_cast<cudaError_t>(e); }
++
++}  // namespace
++
++extern "C" cudaError_t __real_cudaGetDeviceCount(int*);
++extern "C" cudaError_t __real_cudaGetLastError(void);
++extern "C" cudaError_t __real_cudaSetDevice(int);
++
++namespace {
++
++void sync_flag() {
++    const bool hip = g_device >= g_cuda_count && g_device < g_cuda_count + g_hip_count;
++    strata_hybrid_on_hip = hip ? 1 : 0;
++}
++
++void ensure() {
++    std::call_once(g_once, [] {
++        int n = 0;
++        if (__real_cudaGetDeviceCount(&n) != cudaSuccess || n < 0) n = 0;
++        (void) __real_cudaGetLastError();
++        g_cuda_count = n;
++        const int raw = hh_device_count();
++        if (raw > 8) {
++            std::fprintf(stderr, "strata hybrid: %d HIP devices; this build supports 8\n", raw);
++            g_hip_overflow = raw;
++            g_hip_count = 0;
++        } else {
++            HhDevice devs[8]{};
++            int h = hh_devices(devs, 8);
++            if (h < 0) h = 0;
++            if (h > 8) h = 8;
++            g_hip_count = h;
++            for (int i = 0; i < h; ++i) {
++                g_hip_name[i] = devs[i].name;
++                g_hip_arch[i] = devs[i].arch;
++            }
++        }
++        std::fprintf(stderr, "strata hybrid: %d CUDA device(s), %d HIP device(s)\n", g_cuda_count, g_hip_count);
++        for (int i = 0; i < g_hip_count; ++i)
++            std::fprintf(stderr, "strata hybrid: device %d: %s %s\n", g_cuda_count + i, g_hip_name[i].c_str(),
++                         g_hip_arch[i].c_str());
++    });
++    sync_flag();
++}
++
++bool hip_ordinal(int d) {
++    ensure();
++    return d >= g_cuda_count && d < g_cuda_count + g_hip_count;
++}
++
++bool on_hip() {
++    ensure();
++    return hip_ordinal(g_device);
++}
++
++void bind_hip_index(int hip_i) {
++    if (hip_i < 0 || hip_i >= g_hip_count) return;
++    (void) hh_set_device(hip_i);
++}
++
++void bind_hip() {
++    ensure();
++    if (!on_hip()) return;
++    bind_hip_index(g_device - g_cuda_count);
++}
++
++int mem_hip_index(const void* p);
++
++void bind_tracked(const void* a, const void* b = nullptr) {
++    int hip_i = mem_hip_index(a);
++    if (hip_i < 0 && b != nullptr) hip_i = mem_hip_index(b);
++    if (hip_i >= 0) bind_hip_index(hip_i);
++    else bind_hip();
++}
++
++template <typename Set>
++void track(Set& set, void* p) {
++    if (p == nullptr) return;
++    std::lock_guard<std::mutex> lock(g_mu);
++    set.insert(p);
++}
++template <typename Set>
++void untrack(Set& set, void* p) {
++    if (p == nullptr) return;
++    std::lock_guard<std::mutex> lock(g_mu);
++    set.erase(p);
++}
++template <typename Set>
++bool has(const Set& set, void* p) {
++    if (p == nullptr) return false;
++    std::lock_guard<std::mutex> lock(g_mu);
++    return set.count(p) != 0;
++}
++
++void track_mem(void* p, size_t n, int hip_index) {
++    if (p == nullptr || hip_index < 0) return;
++    std::lock_guard<std::mutex> lock(g_mu);
++    g_hip_mem.push_back(
++        Interval{reinterpret_cast<uintptr_t>(p), reinterpret_cast<uintptr_t>(p) + (n == 0 ? 1 : n), hip_index});
++}
++int mem_hip_index(const void* p) {
++    if (p == nullptr) return -1;
++    auto a = reinterpret_cast<uintptr_t>(p);
++    std::lock_guard<std::mutex> lock(g_mu);
++    for (const auto& iv : g_hip_mem)
++        if (a >= iv.base && a < iv.end) return iv.hip_index;
++    return -1;
++}
++void untrack_mem(void* p) {
++    if (p == nullptr) return;
++    auto b = reinterpret_cast<uintptr_t>(p);
++    std::lock_guard<std::mutex> lock(g_mu);
++    std::vector<Interval> kept;
++    for (const auto& iv : g_hip_mem)
++        if (iv.base != b) kept.push_back(iv);
++    g_hip_mem.swap(kept);
++}
++bool mem_is_hip(const void* p) {
++    if (p == nullptr) return false;
++    auto a = reinterpret_cast<uintptr_t>(p);
++    std::lock_guard<std::mutex> lock(g_mu);
++    for (const auto& iv : g_hip_mem)
++        if (a >= iv.base && a < iv.end) return true;
++    return false;
++}
++bool hip_copy(const void* a, const void* b) { return on_hip() || mem_is_hip(a) || mem_is_hip(b); }
++bool hip_stream(cudaStream_t s) { return s != nullptr && has(g_hip_stream, s); }
++
++void* hip_kernel(const void* fn) {
++    Dl_info info{};
++    if (fn == nullptr || dladdr(fn, &info) == 0 || info.dli_sname == nullptr) return nullptr;
++    std::string name = info.dli_sname;
++    if (name.rfind("hipdual_", 0) == 0) return const_cast<void*>(fn);
++    name = "hipdual_" + name;
++    void* hip = dlsym(RTLD_DEFAULT, name.c_str());
++    if (hip == nullptr) {
++        static int said = 0;
++        if (said++ < 8) std::fprintf(stderr, "strata hybrid: no HIP kernel for %s\n", info.dli_sname);
++    }
++    return hip;
++}
++
++void fill_prop(cudaDeviceProp* out, int hip_i) {
++    std::memset(out, 0, sizeof(*out));
++    HhDevice devs[8]{};
++    int n = hh_devices(devs, 8);
++    if (hip_i < 0 || hip_i >= n) return;
++    std::snprintf(out->name, sizeof out->name, "%s", devs[hip_i].name);
++    out->totalGlobalMem = devs[hip_i].total_mem;
++    out->sharedMemPerBlock = devs[hip_i].shared_mem;
++    out->warpSize = devs[hip_i].warp;
++    out->multiProcessorCount = devs[hip_i].sms;
++    out->maxThreadsPerBlock = devs[hip_i].max_threads;
++#if CUDART_VERSION < 13000
++    // CUDA 13 removed cudaDeviceProp::clockRate. fill_prop memsets the
++    // struct, and no CUDA-side consumer in this tree reads a clock field.
++    out->clockRate = devs[hip_i].clock_khz;
++#endif
++    out->l2CacheSize = devs[hip_i].l2;
++    out->integrated = devs[hip_i].integrated;
++    out->pciBusID = devs[hip_i].pci_bus;
++    out->pciDeviceID = devs[hip_i].pci_dev;
++    // major/minor stay 0. ROCm's compute capability is the ISA version, so
++    // gfx1201 would otherwise look like sm_120.
++}
++
++}  // namespace
++
++// The host trampoline (cmake/hip-host-tramp.py) reads this with a %fs
++// initial-exec load and then tail-jumps. It has to stay a signed 32-bit TLS
++// offset in the executable, and it has to change only on this thread.
++extern "C" __attribute__((tls_model("initial-exec"))) thread_local int strata_hybrid_on_hip = 0;
++
++extern "C" int strata_hybrid_hip_overflow() {
++    ensure();
++    return g_hip_overflow;
++}
++extern "C" void strata_hybrid_note_device(int ordinal) {
++    ensure();
++    if (ordinal >= 0 && ordinal < g_cuda_count) {
++        g_device = ordinal;
++        strata_hybrid_on_hip = 0;
++        return;
++    }
++    if (!hip_ordinal(ordinal)) return;
++    g_device = ordinal;
++    strata_hybrid_on_hip = 1;
++}
++extern "C" int strata_hybrid_current_ordinal() {
++    ensure();
++    return g_device;
++}
++extern "C" int strata_hybrid_device_count() {
++    ensure();
++    // Negative when more than 8 HIP devices were dropped. Callers that only
++    // look at the CUDA count would keep going with those GPUs missing.
++    if (g_hip_overflow > 8) return -g_hip_overflow;
++    return g_cuda_count + g_hip_count;
++}
++extern "C" int strata_hybrid_is_hip_device(int ordinal) {
++    ensure();
++    return hip_ordinal(ordinal) ? 1 : 0;
++}
++extern "C" int strata_hybrid_hip_index(int ordinal) {
++    ensure();
++    if (!hip_ordinal(ordinal)) return -1;
++    return ordinal - g_cuda_count;
++}
++extern "C" const char* strata_hybrid_arch(int ordinal) {
++    ensure();
++    if (!hip_ordinal(ordinal)) return "";
++    return g_hip_arch[ordinal - g_cuda_count].c_str();
++}
++
++// Map a CUDA-registered pin so each HIP device can read it in place. One
++// registration, then one device pointer per HIP device. This does not change
++// the CUDA device or strata_hybrid_on_hip, and the pointer stays out of
++// g_hip_host so the primary's own alias is unchanged. A device whose first
++// 64 bytes do not match is left null. If none match, the registration is
++// dropped and the caller keeps those rows on the CPU.
++extern "C" int strata_hip_map_host(void* host, size_t bytes, void** devs, int cap) {
++    if (host == nullptr || devs == nullptr || cap < 1 || bytes < 64) return 1;
++    for (int i = 0; i < cap; ++i) devs[i] = nullptr;
++    ensure();
++    if (g_hip_count < 1) return 2;
++    const int n = g_hip_count < cap ? g_hip_count : cap;
++    int prev = 0;
++    const bool restore = hh_get_device(&prev) == 0;
++    // hipHostRegisterPortable | hipHostRegisterMapped, the same bits CUDA used.
++    const int reg = hh_host_register(host, bytes, 1u | 2u);
++    if (reg != 0) {
++        if (restore) (void) hh_set_device(prev);
++        return reg;
++    }
++    int ok = 0;
++    for (int i = 0; i < n; ++i) {
++        if (hh_set_device(i) != 0) continue;
++        void* p = nullptr;
++        if (hh_host_device_pointer(&p, host, 0) != 0 || p == nullptr) continue;
++        unsigned char probe[64];
++        // hipMemcpyDeviceToHost. The mapped bytes have to match the pin.
++        if (hh_memcpy(probe, p, 64, 2) != 0 || std::memcmp(probe, host, 64) != 0) continue;
++        devs[i] = p;
++        ++ok;
++    }
++    if (restore) (void) hh_set_device(prev);
++    if (ok == 0) {
++        (void) hh_host_unregister(host);
++        for (int i = 0; i < cap; ++i) devs[i] = nullptr;
++        return 5;
++    }
++    return 0;
++}
++extern "C" int strata_hip_unmap_host(void* host) {
++    if (host == nullptr) return 0;
++    ensure();
++    if (g_hip_count < 1) return 0;
++    int prev = 0;
++    const bool restore = hh_get_device(&prev) == 0;
++    const int rc = hh_host_unregister(host);
++    if (restore) (void) hh_set_device(prev);
++    return rc;
++}
++
++extern "C" cudaError_t __wrap_cudaGetDeviceCount(int* n) {
++    if (n == nullptr) return cudaErrorInvalidValue;
++    ensure();
++    // MMQ walks this count and aborts on a HIP ordinal. The full count is
++    // strata_hybrid_device_count().
++    *n = g_cuda_count;
++    return cudaSuccess;
++}
++extern "C" cudaError_t __wrap_cudaSetDevice(int d) {
++    ensure();
++    if (d >= 0 && d < g_cuda_count) {
++        g_device = d;
++        strata_hybrid_on_hip = 0;
++        return __real_cudaSetDevice(d);
++    }
++    if (!hip_ordinal(d)) return cudaErrorInvalidDevice;
++    int e = hh_set_device(d - g_cuda_count);
++    if (e != 0) return Ce(e);
++    g_device = d;
++    strata_hybrid_on_hip = 1;
++    return cudaSuccess;
++}
++extern "C" cudaError_t __real_cudaGetDevice(int*);
++extern "C" cudaError_t __wrap_cudaGetDevice(int* d) {
++    if (d == nullptr) return cudaErrorInvalidValue;
++    ensure();
++    *d = g_device;
++    return cudaSuccess;
++}
++extern "C" cudaError_t strata_real_getDeviceProperties(cudaDeviceProp*, int);
++extern "C" cudaError_t strata_wrap_getDeviceProperties(cudaDeviceProp* p, int d) {
++    ensure();
++    if (p == nullptr) return cudaErrorInvalidValue;
++    if (!hip_ordinal(d)) return strata_real_getDeviceProperties(p, d);
++    fill_prop(p, d - g_cuda_count);
++    return cudaSuccess;
++}
++extern "C" cudaError_t __wrap_cudaGetLastError(void) {
++    if (!on_hip()) return __real_cudaGetLastError();
++    return Ce(hh_last_error());
++}
++extern "C" cudaError_t __real_cudaPeekAtLastError(void);
++extern "C" cudaError_t __wrap_cudaPeekAtLastError(void) {
++    if (!on_hip()) return __real_cudaPeekAtLastError();
++    return Ce(hh_peek_error());
++}
++extern "C" const char* __real_cudaGetErrorString(cudaError_t);
++extern "C" const char* __wrap_cudaGetErrorString(cudaError_t e) {
++    if (!on_hip()) return __real_cudaGetErrorString(e);
++    return hh_error_string((int) e);
++}
++extern "C" cudaError_t __real_cudaDeviceSynchronize(void);
++extern "C" cudaError_t __wrap_cudaDeviceSynchronize(void) {
++    if (!on_hip()) return __real_cudaDeviceSynchronize();
++    bind_hip();
++    return Ce(hh_sync());
++}
++extern "C" cudaError_t __real_cudaMalloc(void**, size_t);
++extern "C" cudaError_t __wrap_cudaMalloc(void** p, size_t n) {
++    if (!on_hip()) return __real_cudaMalloc(p, n);
++    const int hip_i = g_device - g_cuda_count;
++    if (hip_i < 0 || hip_i >= g_hip_count) return cudaErrorInvalidDevice;
++    bind_hip_index(hip_i);
++    int e = hh_malloc(p, n);
++    if (e == 0 && p != nullptr) track_mem(*p, n, hip_i);
++    return Ce(e);
++}
++extern "C" int strata_hybrid_hip_malloc(void** p, size_t n) { return (int) __wrap_cudaMalloc(p, n); }
++extern "C" cudaError_t __real_cudaFree(void*);
++extern "C" cudaError_t __wrap_cudaFree(void* p) {
++    const int hip_i = mem_hip_index(p);
++    if (hip_i >= 0) {
++        bind_hip_index(hip_i);
++        int e = hh_free(p);
++        untrack_mem(p);
++        return Ce(e);
++    }
++    return __real_cudaFree(p);
++}
++extern "C" int strata_hybrid_hip_free(void* p) { return (int) __wrap_cudaFree(p); }
++extern "C" cudaError_t __real_cudaMallocHost(void**, size_t);
++extern "C" cudaError_t __wrap_cudaMallocHost(void** p, size_t n) {
++    if (!on_hip()) return __real_cudaMallocHost(p, n);
++    bind_hip();
++    int e = hh_host_malloc(p, n, 0);
++    if (e == 0 && p != nullptr) track(g_hip_host, *p);
++    return Ce(e);
++}
++extern "C" cudaError_t __real_cudaFreeHost(void*);
++extern "C" cudaError_t __wrap_cudaFreeHost(void* p) {
++    if (!has(g_hip_host, p)) return __real_cudaFreeHost(p);
++    untrack(g_hip_host, p);
++    return Ce(hh_host_free(p));
++}
++extern "C" cudaError_t __real_cudaHostAlloc(void**, size_t, unsigned int);
++extern "C" cudaError_t __wrap_cudaHostAlloc(void** p, size_t n, unsigned int flags) {
++    if (!on_hip()) return __real_cudaHostAlloc(p, n, flags);
++    bind_hip();
++    int e = hh_host_malloc(p, n, flags);
++    if (e == 0 && p != nullptr) track(g_hip_host, *p);
++    return Ce(e);
++}
++extern "C" cudaError_t __real_cudaHostRegister(void*, size_t, unsigned int);
++extern "C" cudaError_t __wrap_cudaHostRegister(void* p, size_t n, unsigned int flags) {
++    if (!on_hip()) return __real_cudaHostRegister(p, n, flags);
++    bind_hip();
++    int e = hh_host_register(p, n, flags);
++    if (e == 0) track(g_hip_host, p);
++    return Ce(e);
++}
++extern "C" cudaError_t __real_cudaHostUnregister(void*);
++extern "C" cudaError_t __wrap_cudaHostUnregister(void* p) {
++    if (!has(g_hip_host, p)) return __real_cudaHostUnregister(p);
++    untrack(g_hip_host, p);
++    return Ce(hh_host_unregister(p));
++}
++extern "C" cudaError_t __real_cudaHostGetDevicePointer(void**, void*, unsigned int);
++extern "C" cudaError_t __wrap_cudaHostGetDevicePointer(void** dev, void* host, unsigned int flags) {
++    if (!has(g_hip_host, host) && !on_hip()) return __real_cudaHostGetDevicePointer(dev, host, flags);
++    bind_hip();
++    int e = hh_host_device_pointer(dev, host, flags);
++    if (e == 0 && dev != nullptr) track_mem(*dev, 1, on_hip() ? g_device - g_cuda_count : 0);
++    return Ce(e);
++}
++extern "C" cudaError_t __real_cudaMemcpy(void*, const void*, size_t, cudaMemcpyKind);
++extern "C" cudaError_t __wrap_cudaMemcpy(void* dst, const void* src, size_t n, cudaMemcpyKind kind) {
++    if (!hip_copy(dst, src)) return __real_cudaMemcpy(dst, src, n, kind);
++    bind_tracked(dst, src);
++    return Ce(hh_memcpy(dst, src, n, (int) kind));
++}
++extern "C" cudaError_t __real_cudaMemcpyAsync(void*, const void*, size_t, cudaMemcpyKind, cudaStream_t);
++extern "C" cudaError_t __wrap_cudaMemcpyAsync(void* dst, const void* src, size_t n, cudaMemcpyKind kind, cudaStream_t s) {
++    if (!hip_copy(dst, src) && !hip_stream(s)) return __real_cudaMemcpyAsync(dst, src, n, kind, s);
++    bind_tracked(dst, src);
++    return Ce(hh_memcpy_async(dst, src, n, (int) kind, s));
++}
++extern "C" cudaError_t __real_cudaMemcpy2DAsync(void*, size_t, const void*, size_t, size_t, size_t, cudaMemcpyKind, cudaStream_t);
++extern "C" cudaError_t __wrap_cudaMemcpy2DAsync(void* dst, size_t dp, const void* src, size_t sp, size_t w, size_t h,
++                                               cudaMemcpyKind kind, cudaStream_t s) {
++    if (!hip_copy(dst, src) && !hip_stream(s)) return __real_cudaMemcpy2DAsync(dst, dp, src, sp, w, h, kind, s);
++    bind_tracked(dst, src);
++    return Ce(hh_memcpy_2d_async(dst, dp, src, sp, w, h, (int) kind, s));
++}
++extern "C" cudaError_t __real_cudaMemset(void*, int, size_t);
++extern "C" cudaError_t __wrap_cudaMemset(void* p, int v, size_t n) {
++    if (!mem_is_hip(p) && !on_hip()) return __real_cudaMemset(p, v, n);
++    bind_tracked(p);
++    return Ce(hh_memset(p, v, n));
++}
++extern "C" cudaError_t __real_cudaMemsetAsync(void*, int, size_t, cudaStream_t);
++extern "C" cudaError_t __wrap_cudaMemsetAsync(void* p, int v, size_t n, cudaStream_t s) {
++    if (!mem_is_hip(p) && !hip_stream(s) && !on_hip()) return __real_cudaMemsetAsync(p, v, n, s);
++    bind_tracked(p);
++    return Ce(hh_memset_async(p, v, n, s));
++}
++extern "C" cudaError_t __real_cudaMemGetInfo(size_t*, size_t*);
++extern "C" cudaError_t __wrap_cudaMemGetInfo(size_t* free_b, size_t* total_b) {
++    if (!on_hip()) return __real_cudaMemGetInfo(free_b, total_b);
++    bind_hip();
++    return Ce(hh_mem_info(free_b, total_b));
++}
++
++extern "C" cudaError_t __wrap_cudaStreamSynchronize(cudaStream_t);
++extern "C" cudaError_t __real_cudaMemcpyPeer(void*, int, const void*, int, size_t);
++cudaError_t peer_bounce(void* dst, int dst_dev, const void* src, int src_dev, size_t n) {
++    constexpr size_t kChunk = 1u << 20;
++    void* buf = std::malloc(n < kChunk ? (n == 0 ? 1 : n) : kChunk);
++    if (buf == nullptr) return cudaErrorMemoryAllocation;
++    const int saved = g_device;
++    cudaError_t e = cudaSuccess;
++    for (size_t off = 0; off < n && e == cudaSuccess;) {
++        const size_t m = n - off < kChunk ? n - off : kChunk;
++        e = __wrap_cudaSetDevice(src_dev);
++        if (e == cudaSuccess)
++            e = __wrap_cudaMemcpy(static_cast<char*>(buf), static_cast<const char*>(src) + off, m, cudaMemcpyDeviceToHost);
++        if (e == cudaSuccess) e = __wrap_cudaSetDevice(dst_dev);
++        if (e == cudaSuccess)
++            e = __wrap_cudaMemcpy(static_cast<char*>(dst) + off, buf, m, cudaMemcpyHostToDevice);
++        off += m;
++    }
++    (void) __wrap_cudaSetDevice(saved);
++    std::free(buf);
++    return e;
++}
++extern "C" cudaError_t __wrap_cudaMemcpyPeer(void* dst, int dst_dev, const void* src, int src_dev, size_t n) {
++    if (!hip_ordinal(dst_dev) && !hip_ordinal(src_dev)) return __real_cudaMemcpyPeer(dst, dst_dev, src, src_dev, n);
++    return peer_bounce(dst, dst_dev, src, src_dev, n);
++}
++extern "C" cudaError_t __real_cudaMemcpyPeerAsync(void*, int, const void*, int, size_t, cudaStream_t);
++extern "C" cudaError_t __wrap_cudaMemcpyPeerAsync(void* dst, int dst_dev, const void* src, int src_dev, size_t n, cudaStream_t s) {
++    if (!hip_ordinal(dst_dev) && !hip_ordinal(src_dev)) return __real_cudaMemcpyPeerAsync(dst, dst_dev, src, src_dev, n, s);
++    // The bounce finishes before return, so work already queued on s has to
++    // finish first. A captured stream cannot take that wait.
++    if (s != nullptr) {
++        cudaStreamCaptureStatus cap = cudaStreamCaptureStatusNone;
++        const cudaError_t query = cudaStreamIsCapturing(s, &cap);
++        if (query == cudaSuccess && cap != cudaStreamCaptureStatusNone) return cudaErrorStreamCaptureUnsupported;
++        if (query != cudaSuccess) (void) cudaGetLastError();
++    }
++    if (const cudaError_t waited = cudaStreamSynchronize(s); waited != cudaSuccess) return waited;
++    return peer_bounce(dst, dst_dev, src, src_dev, n);
++}
++
++extern "C" unsigned __real___cudaPushCallConfiguration(dim3, dim3, size_t, void*);
++extern "C" unsigned __wrap___cudaPushCallConfiguration(dim3 grid, dim3 block, size_t shared, void* stream) {
++    if (!on_hip() && !hip_stream(static_cast<cudaStream_t>(stream))) {
++        g_have_cfg = false;
++        return __real___cudaPushCallConfiguration(grid, block, shared, stream);
++    }
++    g_grid = grid;
++    g_block = block;
++    g_shared = shared;
++    g_stream = static_cast<cudaStream_t>(stream);
++    g_have_cfg = true;
++    // nvcc launches the stub only when this returns 0.
++    return 0;
++}
++extern "C" cudaError_t __real___cudaPopCallConfiguration(dim3*, dim3*, size_t*, void*);
++extern "C" cudaError_t __wrap___cudaPopCallConfiguration(dim3* grid, dim3* block, size_t* shared, void* stream) {
++    if (!g_have_cfg) return __real___cudaPopCallConfiguration(grid, block, shared, stream);
++    if (grid) *grid = g_grid;
++    if (block) *block = g_block;
++    if (shared) *shared = g_shared;
++    if (stream) *static_cast<cudaStream_t*>(stream) = g_stream;
++    g_have_cfg = false;
++    return cudaSuccess;
++}
++extern "C" cudaError_t __real_cudaLaunchKernel(const void*, dim3, dim3, void**, size_t, cudaStream_t);
++extern "C" cudaError_t __wrap_cudaLaunchKernel(const void* fn, dim3 grid, dim3 block, void** args, size_t shared, cudaStream_t stream) {
++    if (!on_hip() && !hip_stream(stream)) return __real_cudaLaunchKernel(fn, grid, block, args, shared, stream);
++    bind_hip();
++    void* hip = hip_kernel(fn);
++    if (hip == nullptr) return cudaErrorInvalidDeviceFunction;
++    return Ce(hh_launch(hip, grid.x, grid.y, grid.z, block.x, block.y, block.z, args, shared, stream));
++}
++extern "C" cudaError_t __real_cudaLaunchKernelExC(const cudaLaunchConfig_t*, const void*, void**);
++extern "C" cudaError_t __wrap_cudaLaunchKernelExC(const cudaLaunchConfig_t* cfg, const void* fn, void** args) {
++    if (cfg == nullptr) return cudaErrorInvalidValue;
++    if (!on_hip() && !hip_stream(cfg->stream)) return __real_cudaLaunchKernelExC(cfg, fn, args);
++    bind_hip();
++    void* hip = hip_kernel(fn);
++    if (hip == nullptr) return cudaErrorInvalidDeviceFunction;
++    return Ce(hh_launch(hip, cfg->gridDim.x, cfg->gridDim.y, cfg->gridDim.z, cfg->blockDim.x, cfg->blockDim.y, cfg->blockDim.z,
++                        args, cfg->dynamicSmemBytes, cfg->stream));
++}
++extern "C" cudaError_t __real_cudaLaunchHostFunc(cudaStream_t, cudaHostFn_t, void*);
++extern "C" cudaError_t __wrap_cudaLaunchHostFunc(cudaStream_t s, cudaHostFn_t fn, void* data) {
++    if (!on_hip() && !hip_stream(s)) return __real_cudaLaunchHostFunc(s, fn, data);
++    bind_hip();
++    return Ce(hh_launch_host(s, reinterpret_cast<void (*)(void*)>(fn), data));
++}
++
++extern "C" cudaError_t __real_cudaStreamCreate(cudaStream_t*);
++extern "C" cudaError_t __wrap_cudaStreamCreate(cudaStream_t* s) {
++    if (!on_hip()) return __real_cudaStreamCreate(s);
++    bind_hip();
++    void* stream = nullptr;
++    int e = hh_stream_create(&stream, 0, 0, 0);
++    if (e == 0 && s != nullptr) {
++        *s = static_cast<cudaStream_t>(stream);
++        track(g_hip_stream, *s);
++    }
++    return Ce(e);
++}
++extern "C" cudaError_t __real_cudaStreamCreateWithFlags(cudaStream_t*, unsigned int);
++extern "C" cudaError_t __wrap_cudaStreamCreateWithFlags(cudaStream_t* s, unsigned int flags) {
++    if (!on_hip()) return __real_cudaStreamCreateWithFlags(s, flags);
++    bind_hip();
++    void* stream = nullptr;
++    int e = hh_stream_create(&stream, flags, 0, 0);
++    if (e == 0 && s != nullptr) {
++        *s = static_cast<cudaStream_t>(stream);
++        track(g_hip_stream, *s);
++    }
++    return Ce(e);
++}
++extern "C" cudaError_t __real_cudaStreamCreateWithPriority(cudaStream_t*, unsigned int, int);
++extern "C" cudaError_t __wrap_cudaStreamCreateWithPriority(cudaStream_t* s, unsigned int flags, int priority) {
++    if (!on_hip()) return __real_cudaStreamCreateWithPriority(s, flags, priority);
++    bind_hip();
++    void* stream = nullptr;
++    int e = hh_stream_create(&stream, flags, priority, 1);
++    if (e == 0 && s != nullptr) {
++        *s = static_cast<cudaStream_t>(stream);
++        track(g_hip_stream, *s);
++    }
++    return Ce(e);
++}
++extern "C" cudaError_t __real_cudaStreamDestroy(cudaStream_t);
++extern "C" cudaError_t __wrap_cudaStreamDestroy(cudaStream_t s) {
++    if (!hip_stream(s)) return __real_cudaStreamDestroy(s);
++    untrack(g_hip_stream, s);
++    return Ce(hh_stream_destroy(s));
++}
++extern "C" cudaError_t __real_cudaStreamSynchronize(cudaStream_t);
++extern "C" cudaError_t __wrap_cudaStreamSynchronize(cudaStream_t s) {
++    if (!hip_stream(s) && !on_hip()) return __real_cudaStreamSynchronize(s);
++    bind_hip();
++    return Ce(hh_stream_sync(s));
++}
++extern "C" cudaError_t __real_cudaStreamQuery(cudaStream_t);
++extern "C" cudaError_t __wrap_cudaStreamQuery(cudaStream_t s) {
++    if (!hip_stream(s) && !on_hip()) return __real_cudaStreamQuery(s);
++    return Ce(hh_stream_query(s));
++}
++extern "C" cudaError_t __real_cudaStreamBeginCapture(cudaStream_t, cudaStreamCaptureMode);
++extern "C" cudaError_t __wrap_cudaStreamBeginCapture(cudaStream_t s, cudaStreamCaptureMode mode) {
++    if (!hip_stream(s) && !on_hip()) return __real_cudaStreamBeginCapture(s, mode);
++    bind_hip();
++    return Ce(hh_stream_begin_capture(s, (int) mode));
++}
++extern "C" cudaError_t __real_cudaStreamEndCapture(cudaStream_t, cudaGraph_t*);
++extern "C" cudaError_t __wrap_cudaStreamEndCapture(cudaStream_t s, cudaGraph_t* g) {
++    if (!hip_stream(s) && !on_hip()) return __real_cudaStreamEndCapture(s, g);
++    bind_hip();
++    void* graph = nullptr;
++    int e = hh_stream_end_capture(s, &graph);
++    if (e == 0 && g != nullptr) {
++        *g = static_cast<cudaGraph_t>(graph);
++        track(g_hip_graph, *g);
++    }
++    return Ce(e);
++}
++extern "C" cudaError_t __real_cudaStreamIsCapturing(cudaStream_t, cudaStreamCaptureStatus*);
++extern "C" cudaError_t __wrap_cudaStreamIsCapturing(cudaStream_t s, cudaStreamCaptureStatus* st) {
++    if (!hip_stream(s) && !on_hip()) return __real_cudaStreamIsCapturing(s, st);
++    return Ce(hh_stream_is_capturing(s, reinterpret_cast<int*>(st)));
++}
++extern "C" cudaError_t strata_real_streamGetCaptureInfo(cudaStream_t, cudaStreamCaptureStatus*, unsigned long long*,
++                                                         cudaGraph_t*, const cudaGraphNode_t**, const cudaGraphEdgeData**, size_t*);
++extern "C" cudaError_t strata_wrap_streamGetCaptureInfo(cudaStream_t s, cudaStreamCaptureStatus* st, unsigned long long* id,
++                                                         cudaGraph_t* graph, const cudaGraphNode_t** deps,
++                                                         const cudaGraphEdgeData** edges, size_t* ndeps) {
++    if (!hip_stream(s) && !on_hip()) return strata_real_streamGetCaptureInfo(s, st, id, graph, deps, edges, ndeps);
++    if (edges) *edges = nullptr;
++    void* g = nullptr;
++    const void** d = nullptr;
++    int status = 0;
++    int e = hh_stream_capture_info(s, &status, id, &g, &d, ndeps);
++    if (st) *st = static_cast<cudaStreamCaptureStatus>(status);
++    if (graph) *graph = static_cast<cudaGraph_t>(g);
++    if (deps) *deps = (const cudaGraphNode_t*) d;
++    return Ce(e);
++}
++extern "C" cudaError_t __real_cudaStreamWaitEvent(cudaStream_t, cudaEvent_t, unsigned int);
++extern "C" cudaError_t __wrap_cudaStreamWaitEvent(cudaStream_t s, cudaEvent_t ev, unsigned int flags) {
++    if (!hip_stream(s) && !has(g_hip_event, ev)) return __real_cudaStreamWaitEvent(s, ev, flags);
++    return Ce(hh_stream_wait_event(s, ev, flags));
++}
++
++extern "C" cudaError_t __real_cudaEventCreate(cudaEvent_t*);
++extern "C" cudaError_t __wrap_cudaEventCreate(cudaEvent_t* ev) {
++    if (!on_hip()) return __real_cudaEventCreate(ev);
++    bind_hip();
++    void* e = nullptr;
++    int err = hh_event_create(&e, 0, 0);
++    if (err == 0 && ev) {
++        *ev = static_cast<cudaEvent_t>(e);
++        track(g_hip_event, *ev);
++    }
++    return Ce(err);
++}
++extern "C" cudaError_t __real_cudaEventCreateWithFlags(cudaEvent_t*, unsigned int);
++extern "C" cudaError_t __wrap_cudaEventCreateWithFlags(cudaEvent_t* ev, unsigned int flags) {
++    if (!on_hip()) return __real_cudaEventCreateWithFlags(ev, flags);
++    bind_hip();
++    void* e = nullptr;
++    int err = hh_event_create(&e, flags, 1);
++    if (err == 0 && ev) {
++        *ev = static_cast<cudaEvent_t>(e);
++        track(g_hip_event, *ev);
++    }
++    return Ce(err);
++}
++extern "C" cudaError_t __real_cudaEventDestroy(cudaEvent_t);
++extern "C" cudaError_t __wrap_cudaEventDestroy(cudaEvent_t ev) {
++    if (!has(g_hip_event, ev)) return __real_cudaEventDestroy(ev);
++    untrack(g_hip_event, ev);
++    return Ce(hh_event_destroy(ev));
++}
++extern "C" cudaError_t __real_cudaEventRecord(cudaEvent_t, cudaStream_t);
++extern "C" cudaError_t __wrap_cudaEventRecord(cudaEvent_t ev, cudaStream_t s) {
++    if (!has(g_hip_event, ev) && !hip_stream(s)) return __real_cudaEventRecord(ev, s);
++    return Ce(hh_event_record(ev, s));
++}
++extern "C" cudaError_t __real_cudaEventSynchronize(cudaEvent_t);
++extern "C" cudaError_t __wrap_cudaEventSynchronize(cudaEvent_t ev) {
++    if (!has(g_hip_event, ev)) return __real_cudaEventSynchronize(ev);
++    return Ce(hh_event_sync(ev));
++}
++extern "C" cudaError_t __real_cudaEventQuery(cudaEvent_t);
++extern "C" cudaError_t __wrap_cudaEventQuery(cudaEvent_t ev) {
++    if (!has(g_hip_event, ev)) return __real_cudaEventQuery(ev);
++    return Ce(hh_event_query(ev));
++}
++extern "C" cudaError_t __real_cudaEventElapsedTime(float*, cudaEvent_t, cudaEvent_t);
++extern "C" cudaError_t __wrap_cudaEventElapsedTime(float* ms, cudaEvent_t a, cudaEvent_t b) {
++    if (!has(g_hip_event, a) && !has(g_hip_event, b)) return __real_cudaEventElapsedTime(ms, a, b);
++    return Ce(hh_event_elapsed(ms, a, b));
++}
++
++extern "C" cudaError_t __real_cudaGraphDestroy(cudaGraph_t);
++extern "C" cudaError_t __wrap_cudaGraphDestroy(cudaGraph_t g) {
++    if (!has(g_hip_graph, g)) return __real_cudaGraphDestroy(g);
++    untrack(g_hip_graph, g);
++    return Ce(hh_graph_destroy(g));
++}
++extern "C" cudaError_t __real_cudaGraphExecDestroy(cudaGraphExec_t);
++extern "C" cudaError_t __wrap_cudaGraphExecDestroy(cudaGraphExec_t g) {
++    if (!has(g_hip_exec, g)) return __real_cudaGraphExecDestroy(g);
++    untrack(g_hip_exec, g);
++    return Ce(hh_graph_exec_destroy(g));
++}
++extern "C" cudaError_t __real_cudaGraphInstantiate(cudaGraphExec_t*, cudaGraph_t, unsigned long long);
++extern "C" cudaError_t __wrap_cudaGraphInstantiate(cudaGraphExec_t* exec, cudaGraph_t g, unsigned long long flags) {
++    if (!has(g_hip_graph, g)) return __real_cudaGraphInstantiate(exec, g, flags);
++    bind_hip();
++    void* out = nullptr;
++    int e = hh_graph_instantiate(&out, g, flags);
++    if (e == 0 && exec) {
++        *exec = static_cast<cudaGraphExec_t>(out);
++        track(g_hip_exec, *exec);
++    }
++    return Ce(e);
++}
++extern "C" cudaError_t __real_cudaGraphLaunch(cudaGraphExec_t, cudaStream_t);
++extern "C" cudaError_t __wrap_cudaGraphLaunch(cudaGraphExec_t exec, cudaStream_t s) {
++    if (!has(g_hip_exec, exec)) return __real_cudaGraphLaunch(exec, s);
++    bind_hip();
++    return Ce(hh_graph_launch(exec, s));
++}
++extern "C" cudaError_t __real_cudaGraphUpload(cudaGraphExec_t, cudaStream_t);
++extern "C" cudaError_t __wrap_cudaGraphUpload(cudaGraphExec_t exec, cudaStream_t s) {
++    if (!has(g_hip_exec, exec)) return __real_cudaGraphUpload(exec, s);
++    return Ce(hh_graph_upload(exec, s));
++}
++extern "C" cudaError_t __real_cudaGraphGetNodes(cudaGraph_t, cudaGraphNode_t*, size_t*);
++extern "C" cudaError_t __wrap_cudaGraphGetNodes(cudaGraph_t g, cudaGraphNode_t* nodes, size_t* n) {
++    if (!has(g_hip_graph, g)) return __real_cudaGraphGetNodes(g, nodes, n);
++    return Ce(hh_graph_nodes(g, reinterpret_cast<void**>(nodes), n));
++}
++extern "C" cudaError_t strata_real_graphGetEdges(cudaGraph_t, cudaGraphNode_t*, cudaGraphNode_t*, cudaGraphEdgeData*, size_t*);
++extern "C" cudaError_t strata_wrap_graphGetEdges(cudaGraph_t g, cudaGraphNode_t* from, cudaGraphNode_t* to,
++                                                  cudaGraphEdgeData* edges, size_t* n) {
++    if (!has(g_hip_graph, g)) return strata_real_graphGetEdges(g, from, to, edges, n);
++    int e = hh_graph_edges(g, reinterpret_cast<void**>(from), reinterpret_cast<void**>(to), n);
++    if (e == 0 && edges && n) std::memset(edges, 0, sizeof(cudaGraphEdgeData) * (*n));
++    return Ce(e);
++}
++extern "C" cudaError_t __real_cudaGraphNodeGetType(cudaGraphNode_t, cudaGraphNodeType*);
++extern "C" cudaError_t __wrap_cudaGraphNodeGetType(cudaGraphNode_t node, cudaGraphNodeType* ty) {
++    if (on_hip()) {
++        int kind = 0;
++        if (hh_graph_node_type(node, &kind) == 0) {
++            if (ty) *ty = static_cast<cudaGraphNodeType>(kind);
++            return cudaSuccess;
++        }
++    }
++    return __real_cudaGraphNodeGetType(node, ty);
++}
++extern "C" cudaError_t __real_cudaGraphKernelNodeGetParams(cudaGraphNode_t, cudaKernelNodeParams*);
++extern "C" cudaError_t __wrap_cudaGraphKernelNodeGetParams(cudaGraphNode_t node, cudaKernelNodeParams* p) {
++    if (on_hip() && p) {
++        void* fn = nullptr;
++        unsigned gx = 1, gy = 1, gz = 1, bx = 1, by = 1, bz = 1, shared = 0;
++        void** kp = nullptr;
++        void** extra = nullptr;
++        if (hh_graph_kernel_params(node, &fn, &gx, &gy, &gz, &bx, &by, &bz, &shared, &kp, &extra) == 0) {
++            std::memset(p, 0, sizeof(*p));
++            p->func = fn;
++            p->gridDim = dim3(gx, gy, gz);
++            p->blockDim = dim3(bx, by, bz);
++            p->sharedMemBytes = shared;
++            p->kernelParams = kp;
++            p->extra = extra;
++            return cudaSuccess;
++        }
++    }
++    return __real_cudaGraphKernelNodeGetParams(node, p);
++}
++
++extern "C" cudaError_t __real_cudaFuncGetAttributes(cudaFuncAttributes*, const void*);
++extern "C" cudaError_t __wrap_cudaFuncGetAttributes(cudaFuncAttributes* attr, const void* fn) {
++    void* hip = on_hip() ? hip_kernel(fn) : nullptr;
++    if (hip == nullptr) return __real_cudaFuncGetAttributes(attr, fn);
++    if (attr == nullptr) return cudaErrorInvalidValue;
++    std::memset(attr, 0, sizeof(*attr));
++    return Ce(hh_func_attrs(hip, &attr->sharedSizeBytes, &attr->constSizeBytes, &attr->localSizeBytes, &attr->maxThreadsPerBlock,
++                            &attr->numRegs, &attr->ptxVersion, &attr->binaryVersion, &attr->cacheModeCA,
++                            &attr->maxDynamicSharedSizeBytes, &attr->preferredShmemCarveout));
++}
++extern "C" cudaError_t __real_cudaFuncSetAttribute(const void*, cudaFuncAttribute, int);
++extern "C" cudaError_t __wrap_cudaFuncSetAttribute(const void* fn, cudaFuncAttribute attr, int value) {
++    void* hip = on_hip() ? hip_kernel(fn) : nullptr;
++    if (hip == nullptr) return __real_cudaFuncSetAttribute(fn, attr, value);
++    return Ce(hh_func_set_attr(hip, (int) attr, value));
++}
++extern "C" cudaError_t __real_cudaFuncGetName(const char**, const void*);
++extern "C" cudaError_t __wrap_cudaFuncGetName(const char** name, const void* fn) {
++    if (!on_hip()) return __real_cudaFuncGetName(name, fn);
++    Dl_info info{};
++    if (name == nullptr || dladdr(fn, &info) == 0 || info.dli_sname == nullptr) return cudaErrorInvalidDeviceFunction;
++    *name = info.dli_sname;
++    return cudaSuccess;
++}
++extern "C" cudaError_t __real_cudaGetSymbolAddress(void**, const void*);
++extern "C" cudaError_t __wrap_cudaGetSymbolAddress(void** dev, const void* symbol) {
++    if (!on_hip()) return __real_cudaGetSymbolAddress(dev, symbol);
++    bind_hip();
++    void* hip = hip_kernel(symbol);
++    return Ce(hh_symbol_address(dev, hip != nullptr ? hip : symbol));
++}
++extern "C" cudaError_t __real_cudaDeviceGetAttribute(int*, cudaDeviceAttr, int);
++extern "C" cudaError_t __wrap_cudaDeviceGetAttribute(int* v, cudaDeviceAttr attr, int d) {
++    if (!hip_ordinal(d)) return __real_cudaDeviceGetAttribute(v, attr, d);
++    return Ce(hh_device_attr(v, (int) attr, d - g_cuda_count));
++}
++extern "C" cudaError_t __real_cudaDeviceGetStreamPriorityRange(int*, int*);
++extern "C" cudaError_t __wrap_cudaDeviceGetStreamPriorityRange(int* least, int* greatest) {
++    if (!on_hip()) return __real_cudaDeviceGetStreamPriorityRange(least, greatest);
++    bind_hip();
++    return Ce(hh_stream_priority_range(least, greatest));
++}
++extern "C" cudaError_t __real_cudaDeviceCanAccessPeer(int*, int, int);
++extern "C" cudaError_t __wrap_cudaDeviceCanAccessPeer(int* can, int dev, int peer) {
++    if (can == nullptr) return cudaErrorInvalidValue;
++    if (hip_ordinal(dev) || hip_ordinal(peer)) {
++        *can = 0;
++        return cudaSuccess;
++    }
++    return __real_cudaDeviceCanAccessPeer(can, dev, peer);
++}
++extern "C" cudaError_t __real_cudaDeviceEnablePeerAccess(int, unsigned int);
++extern "C" cudaError_t __wrap_cudaDeviceEnablePeerAccess(int peer, unsigned int flags) {
++    if (hip_ordinal(peer) || on_hip()) return cudaSuccess;
++    return __real_cudaDeviceEnablePeerAccess(peer, flags);
++}
++extern "C" cudaError_t __real_cudaDeviceDisablePeerAccess(int);
++extern "C" cudaError_t __wrap_cudaDeviceDisablePeerAccess(int peer) {
++    if (hip_ordinal(peer) || on_hip()) return cudaSuccess;
++    return __real_cudaDeviceDisablePeerAccess(peer);
++}
++extern "C" cudaError_t __real_cudaDriverGetVersion(int*);
++extern "C" cudaError_t __wrap_cudaDriverGetVersion(int* v) {
++    if (!on_hip()) return __real_cudaDriverGetVersion(v);
++    return Ce(hh_driver_version(v));
++}
++extern "C" cudaError_t __real_cudaRuntimeGetVersion(int*);
++extern "C" cudaError_t __wrap_cudaRuntimeGetVersion(int* v) {
++    if (!on_hip()) return __real_cudaRuntimeGetVersion(v);
++    return Ce(hh_runtime_version(v));
++}
++extern "C" cudaError_t __real_cudaInitDevice(int, unsigned int, unsigned int);
++extern "C" cudaError_t __wrap_cudaInitDevice(int d, unsigned int device_flags, unsigned int mem) {
++    if (!hip_ordinal(d)) return __real_cudaInitDevice(d, device_flags, mem);
++    (void) mem;
++    // Must not leave the helper current: DeviceScope reads the current device after this returns.
++    const int saved = g_device;
++    const cudaError_t e = __wrap_cudaSetDevice(d);
++    if (e == cudaSuccess) (void) hh_set_device_flags(device_flags);
++    const cudaError_t back = __wrap_cudaSetDevice(saved);
++    return e != cudaSuccess ? e : back;
++}
++extern "C" cudaError_t __real_cudaGetDriverEntryPointByVersion(const char*, void**, unsigned int, unsigned long long,
++                                                              cudaDriverEntryPointQueryResult*);
++extern "C" cudaError_t __wrap_cudaGetDriverEntryPointByVersion(const char* symbol, void** fn, unsigned int version,
++                                                              unsigned long long flags, cudaDriverEntryPointQueryResult* status) {
++    if (!on_hip()) return __real_cudaGetDriverEntryPointByVersion(symbol, fn, version, flags, status);
++    if (status) *status = cudaDriverEntryPointSymbolNotFound;
++    if (fn) *fn = nullptr;
++    return cudaErrorNotSupported;
++}
++extern "C" cudaError_t __real_cudaOccupancyMaxActiveBlocksPerMultiprocessorWithFlags(int*, const void*, int, size_t, unsigned int);
++extern "C" cudaError_t __wrap_cudaOccupancyMaxActiveBlocksPerMultiprocessorWithFlags(int* blocks, const void* fn, int block,
++                                                                                    size_t smem, unsigned int flags) {
++    void* hip = on_hip() ? hip_kernel(fn) : nullptr;
++    if (hip == nullptr) return __real_cudaOccupancyMaxActiveBlocksPerMultiprocessorWithFlags(blocks, fn, block, smem, flags);
++    bind_hip();
++    return Ce(hh_occupancy(blocks, hip, block, smem, flags));
++}
++extern "C" cudaError_t __real_cudaOccupancyMaxActiveClusters(int*, const void*, const cudaLaunchConfig_t*);
++extern "C" cudaError_t __wrap_cudaOccupancyMaxActiveClusters(int* clusters, const void* fn, const cudaLaunchConfig_t* cfg) {
++    if (!on_hip()) return __real_cudaOccupancyMaxActiveClusters(clusters, fn, cfg);
++    if (clusters) *clusters = 0;
++    return cudaErrorNotSupported;
++}
++
++#ifndef STRATA_HYBRID_NO_BLAS
++namespace {
++bool blas_hip(cublasHandle_t h) { return has(g_hip_blas, h) || on_hip(); }
++cublasStatus_t Bs(int s) { return static_cast<cublasStatus_t>(s); }
++}  // namespace
++extern "C" cublasStatus_t __real_cublasCreate_v2(cublasHandle_t*);
++extern "C" cublasStatus_t __wrap_cublasCreate_v2(cublasHandle_t* h) {
++    if (!on_hip()) return __real_cublasCreate_v2(h);
++    bind_hip();
++    void* handle = nullptr;
++    int s = hh_blas_create(&handle);
++    if (s == 0 && h) {
++        *h = static_cast<cublasHandle_t>(handle);
++        track(g_hip_blas, *h);
++    }
++    return Bs(s);
++}
++extern "C" cublasStatus_t __real_cublasDestroy_v2(cublasHandle_t);
++extern "C" cublasStatus_t __wrap_cublasDestroy_v2(cublasHandle_t h) {
++    if (!has(g_hip_blas, h)) return __real_cublasDestroy_v2(h);
++    untrack(g_hip_blas, h);
++    return Bs(hh_blas_destroy(h));
++}
++extern "C" cublasStatus_t __real_cublasSetStream_v2(cublasHandle_t, cudaStream_t);
++extern "C" cublasStatus_t __wrap_cublasSetStream_v2(cublasHandle_t h, cudaStream_t s) {
++    if (!blas_hip(h)) return __real_cublasSetStream_v2(h, s);
++    return Bs(hh_blas_set_stream(h, s));
++}
++extern "C" cublasStatus_t __real_cublasSetMathMode(cublasHandle_t, cublasMath_t);
++extern "C" cublasStatus_t __wrap_cublasSetMathMode(cublasHandle_t h, cublasMath_t mode) {
++    if (!blas_hip(h)) return __real_cublasSetMathMode(h, mode);
++    int s = hh_blas_set_math(h, (int) mode);
++    return s == 0 ? CUBLAS_STATUS_SUCCESS : Bs(s);
++}
++extern "C" cublasStatus_t __real_cublasSetWorkspace_v2(cublasHandle_t, void*, size_t);
++extern "C" cublasStatus_t __wrap_cublasSetWorkspace_v2(cublasHandle_t h, void* workspace, size_t bytes) {
++    if (!blas_hip(h)) return __real_cublasSetWorkspace_v2(h, workspace, bytes);
++    return Bs(hh_blas_set_workspace(h, workspace, bytes));
++}
++extern "C" cublasStatus_t __real_cublasSgemm_v2(cublasHandle_t, cublasOperation_t, cublasOperation_t, int, int, int, const float*,
++                                               const float*, int, const float*, int, const float*, float*, int);
++extern "C" cublasStatus_t __wrap_cublasSgemm_v2(cublasHandle_t h, cublasOperation_t ta, cublasOperation_t tb, int m, int n, int k,
++                                               const float* alpha, const float* A, int lda, const float* B, int ldb,
++                                               const float* beta, float* C, int ldc) {
++    if (!blas_hip(h)) return __real_cublasSgemm_v2(h, ta, tb, m, n, k, alpha, A, lda, B, ldb, beta, C, ldc);
++    return Bs(hh_blas_sgemm(h, (int) ta, (int) tb, m, n, k, alpha, A, lda, B, ldb, beta, C, ldc));
++}
++extern "C" cublasStatus_t __real_cublasGemmEx(cublasHandle_t, cublasOperation_t, cublasOperation_t, int, int, int, const void*,
++                                             const void*, cudaDataType, int, const void*, cudaDataType, int, const void*, void*,
++                                             cudaDataType, int, cublasComputeType_t, cublasGemmAlgo_t);
++extern "C" cublasStatus_t __wrap_cublasGemmEx(cublasHandle_t h, cublasOperation_t ta, cublasOperation_t tb, int m, int n, int k,
++                                             const void* alpha, const void* A, cudaDataType At, int lda, const void* B,
++                                             cudaDataType Bt, int ldb, const void* beta, void* C, cudaDataType Ct, int ldc,
++                                             cublasComputeType_t compute, cublasGemmAlgo_t algo) {
++    if (!blas_hip(h))
++        return __real_cublasGemmEx(h, ta, tb, m, n, k, alpha, A, At, lda, B, Bt, ldb, beta, C, Ct, ldc, compute, algo);
++    return Bs(hh_blas_gemm_ex(h, (int) ta, (int) tb, m, n, k, alpha, A, (int) At, lda, B, (int) Bt, ldb, beta, C, (int) Ct, ldc,
++                              (int) compute, (int) algo));
++}
++extern "C" cublasStatus_t __real_cublasGemmStridedBatchedEx(cublasHandle_t, cublasOperation_t, cublasOperation_t, int, int, int,
++                                                           const void*, const void*, cudaDataType, int, long long int, const void*,
++                                                           cudaDataType, int, long long int, const void*, void*, cudaDataType, int,
++                                                           long long int, int, cublasComputeType_t, cublasGemmAlgo_t);
++extern "C" cublasStatus_t __wrap_cublasGemmStridedBatchedEx(
++    cublasHandle_t h, cublasOperation_t ta, cublasOperation_t tb, int m, int n, int k, const void* alpha, const void* A,
++    cudaDataType At, int lda, long long strideA, const void* B, cudaDataType Bt, int ldb, long long strideB, const void* beta,
++    void* C, cudaDataType Ct, int ldc, long long strideC, int batch, cublasComputeType_t compute, cublasGemmAlgo_t algo) {
++    if (!blas_hip(h))
++        return __real_cublasGemmStridedBatchedEx(h, ta, tb, m, n, k, alpha, A, At, lda, strideA, B, Bt, ldb, strideB, beta, C, Ct,
++                                                 ldc, strideC, batch, compute, algo);
++    return Bs(hh_blas_gemm_strided(h, (int) ta, (int) tb, m, n, k, alpha, A, (int) At, lda, strideA, B, (int) Bt, ldb, strideB, beta,
++                                   C, (int) Ct, ldc, strideC, batch, (int) compute, (int) algo));
++}
++#endif
+diff --git a/engine/src/core/peer_experts.cpp b/engine/src/core/peer_experts.cpp
+index 402975ef1cc..79e45ce62ee 100644
+--- a/engine/src/core/peer_experts.cpp
++++ b/engine/src/core/peer_experts.cpp
+@@ -26,6 +26,10 @@
+ #include <unistd.h>
+ #endif
+ 
++#if defined(STRATA_HYBRID)
++extern "C" int strata_hybrid_device_count();
++#endif
++
+ namespace strata::core {
+ 
+ static bool g_peer_portable = false;
+@@ -190,7 +194,15 @@ bool PeerExperts::open(int device, const std::vector<std::pair<int32_t, int32_t>
+                        std::string& err) {
+     close();
+     int count = 0;
++#if defined(STRATA_HYBRID)
++    count = strata_hybrid_device_count();
++    if (count < 0) {
++        err = "peer experts: too many HIP devices";
++        return false;
++    }
++#else
+     if (!ck(cudaGetDeviceCount(&count), "cudaGetDeviceCount", err)) return false;
++#endif
+     if (device < 0 || device >= count || device == primary_device()) {
+         err = "peer experts: CUDA device " + std::to_string(device) + " is not a valid secondary GPU (" + std::to_string(count) +
+               " devices, primary=" + std::to_string(primary_device()) + "; set CUDA_VISIBLE_DEVICES)";
+diff --git a/engine/src/core/remote_experts.cpp b/engine/src/core/remote_experts.cpp
+index 7d49b26daa6..fb334301e21 100644
+--- a/engine/src/core/remote_experts.cpp
++++ b/engine/src/core/remote_experts.cpp
+@@ -15,6 +15,11 @@
+ #include <cstdlib>
+ #include <cstring>
+ 
++#if defined(STRATA_HYBRID)
++extern "C" int strata_hybrid_device_count();
++extern "C" int strata_hybrid_is_hip_device(int ordinal);
++#endif
++
+ namespace strata::core {
+ namespace {
+ constexpr int64_t H = strata::kernels::cpu::H;
+@@ -68,9 +73,26 @@ bool check(cudaError_t result, const char* what, std::string& err, int device) {
+ 
+ RemoteExperts::~RemoteExperts() { close(); }
+ 
++#if defined(STRATA_HYBRID)
++bool RemoteExperts::claims(int64_t layer, int32_t expert) const {
++    if (holds(layer, expert)) return true;
++    if (pinned_src_ == nullptr) return false;
++    const int hip = strata_hybrid_hip_index(device_);
++    return hip >= 0 && pinned_src_->apu_blob(hip, layer, expert) != nullptr;
++}
++#endif
++
+ bool RemoteExperts::preflight(int device, double& free_gib, std::string& err) {
+     int count = 0;
++#if defined(STRATA_HYBRID)
++    count = strata_hybrid_device_count();
++    if (count < 0) {
++        err = "too many HIP devices (" + std::to_string(-count) + "); this build supports 8";
++        return false;
++    }
++#else
+     if (!check(cudaGetDeviceCount(&count), "cudaGetDeviceCount", err, device)) return false;
++#endif
+     if (device < 0 || device >= count) {
+         err = "CUDA" + std::to_string(device) + " experts: CUDA device is not visible";
+         return false;
+@@ -98,6 +120,10 @@ bool RemoteExperts::preflight(int device, double& free_gib, std::string& err) {
+ }
+ 
+ void RemoteExperts::close() {
++#if defined(STRATA_HYBRID)
++    pinned_src_ = nullptr;
++    pinned_rows_ = 0;
++#endif
+     if (device_ < 0) return;
+     DeviceScope scope(device_);
+     if (scope.ok) {
+@@ -139,7 +165,15 @@ bool RemoteExperts::open(int device, int slots, int64_t layers, int64_t experts,
+                          std::vector<uint8_t>& claimed, std::string& err, bool auto_size) {
+     close();
+     int count = 0;
++#if defined(STRATA_HYBRID)
++    count = strata_hybrid_device_count();
++    if (count < 0) {
++        err = "too many HIP devices (" + std::to_string(-count) + "); this build supports 8";
++        return false;
++    }
++#else
+     if (!check(cudaGetDeviceCount(&count), "cudaGetDeviceCount", err, device)) return false;
++#endif
+     if (device < 0 || device >= count || slots <= 0 || ranked.empty() ||
+         layers <= 0 || experts <= 0 || claimed.size() != (size_t) layers * (size_t) experts ||
+         device == primary_device()) {   // the helper cannot be the primary device (any visible ordinal)
+@@ -292,14 +326,31 @@ bool RemoteExperts::begin(int64_t layer, const float* x, const int32_t* ids, int
+     }
+     std::fill(owned_.begin(), owned_.begin() + n, 0);
+     group_id_.clear(); ptr_.clear(); start_.clear(); dst_.clear(); tok_.clear(); original_row_.clear();
++#if defined(STRATA_HYBRID)
++    // A layer this cache missed can still hold pinned experts. The dispatch marks
++    // a claimed row kind 2 so the next helper does not take it.
++    if (!layers_present_[(size_t) layer] && pinned_src_ == nullptr) return true;
++#else
+     if (!layers_present_[(size_t) layer]) return true;
++#endif
+     std::fill(group_of_.begin(), group_of_.begin() + n, -1);
+     for (int64_t i = 0; i < n; ++i) {
+         const int32_t e = ids[i];
+         if ((kind && kind[i] != -1) || e < 0 || e >= n_expert_ ||
+             (primary_res && primary_res[(size_t) layer * (size_t) n_expert_ + (size_t) e] >= 0)) continue;
+         const int32_t slot = cache_.slot_of(layer, e);
++#if defined(STRATA_HYBRID)
++        const uint8_t* weight = slot >= 0 ? cache_.device_slot(slot) : nullptr;
++        bool from_pin = false;
++        if (weight == nullptr && pinned_src_ != nullptr) {
++            const int hip = strata_hybrid_hip_index(device_);
++            if (hip >= 0) weight = pinned_src_->apu_blob(hip, layer, e);
++            from_pin = weight != nullptr;
++        }
++        if (weight == nullptr) continue;
++#else
+         if (slot < 0) continue;
++#endif
+         owned_[(size_t) i] = 1;
+         int32_t group = -1;
+         for (size_t g = 0; g < group_id_.size(); ++g)
+@@ -307,9 +358,16 @@ bool RemoteExperts::begin(int64_t layer, const float* x, const int32_t* ids, int
+         if (group < 0) {
+             group = (int32_t) group_id_.size();
+             group_id_.push_back(e);
++#if defined(STRATA_HYBRID)
++            ptr_.push_back((unsigned long long) weight);
++#else
+             ptr_.push_back((unsigned long long) cache_.device_slot(slot));
++#endif
+         }
+         group_of_[(size_t) i] = group;
++#if defined(STRATA_HYBRID)
++        if (from_pin) ++pinned_rows_;
++#endif
+         ++computed_;
+     }
+     if (group_id_.empty()) return true;
+@@ -384,12 +442,19 @@ bool RemoteExperts::finish(float* out, std::string& err) {
+     // takes - on HIP especially, where the CUDA branch's cudaInitDevice(ScheduleSpin) does not exist and the
+     // device keeps its default policy.  STRATA_REMOTE_SPIN=0 keeps the blocking sync (the same switch the CUDA
+     // branch reads).
+-#if defined(STRATA_USE_HIP)   // HIP only: the CUDA branch's cudaInitDevice(ScheduleSpin) already makes the sync spin
++#if defined(STRATA_USE_HIP) || defined(STRATA_HYBRID)
++    // HIP has no cudaInitDevice(ScheduleSpin). A hybrid build still takes that
++    // call for an NVIDIA helper, and busy-waits only when this helper is HIP.
+     static const bool spin = [] {
+         const char* v = std::getenv("STRATA_REMOTE_SPIN");
+         return !(v != nullptr && v[0] == '0');
+     }();
+-    if (spin) {
++#if defined(STRATA_HYBRID)
++    const bool hip_helper = strata_hybrid_is_hip_device(device_) != 0;
++#else
++    const bool hip_helper = true;
++#endif
++    if (spin && hip_helper) {
+         cudaError_t e;
+         while ((e = cudaStreamQuery(stream_)) == cudaErrorNotReady) {
+         }
+diff --git a/engine/src/core/verify.cpp b/engine/src/core/verify.cpp
+index 100fc56f0a0..d81792b393d 100644
+--- a/engine/src/core/verify.cpp
++++ b/engine/src/core/verify.cpp
+@@ -623,16 +623,23 @@ bool sh_stream_on() {
+ // the launch (the wait then passes at once); later launches keep the order that overlaps the read with layer 0 (reading
+ // first costs about 1.4% decode on gfx1151).  Mode 0: never, 1: every launch, 2: the first launch of each graph.  Default:
+ // 2 on HIP, 0 elsewhere (the CUDA path is unchanged).  STRATA_VERIFY_EARLY_PLE_FLAG=0 / 1 / 2 forces a mode.
+-int early_ple_flag_mode() {
+-    static const int mode = [] {
++// Hybrid (the opt-in CUDA+HIP build): 2 for a graph on a HIP ordinal - the same hang - 0 for a graph on a CUDA ordinal.
++#if defined(STRATA_HYBRID)
++extern "C" int strata_hybrid_is_hip_device(int ordinal);
++#endif
++int early_ple_flag_mode(int device = -1) {
++    static const int forced = [] {
+         if (const char* v = std::getenv("STRATA_VERIFY_EARLY_PLE_FLAG")) return std::atoi(v) < 0 ? 0 : std::min(2, std::atoi(v));
++        return -1;
++    }();
++    if (forced >= 0) return forced;
+ #if defined(STRATA_USE_HIP)
+-        return 2;
++    return 2;
++#elif defined(STRATA_HYBRID)
++    return device >= 0 && strata_hybrid_is_hip_device(device) != 0 ? 2 : 0;
+ #else
+-        return 0;
++    return 0;
+ #endif
+-    }();
+-    return mode;
+ }
+ 
+ // A one-token window always keeps its token, so its graph advances the sequence state itself (the GDN conv history
+@@ -6822,7 +6829,7 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
+     const bool dev_pcie_run = device_pcie_fill_active(/*batch_rec=*/false, active_tree_ != nullptr, /*loop_on=*/false);
+ #endif
+     const bool layer_ar_ple = strata::core::layer_ar_pre_gather_ple(layer_ar_, ar_on(), do_ple);
+-    if (!pre && ar_on() && !test_stall && (early_ple_flag_mode() == 1 || (early_ple_flag_mode() == 2 && !graph_launched))) {
++    if (!pre && ar_on() && !test_stall && (early_ple_flag_mode(device_) == 1 || (early_ple_flag_mode(device_) == 2 && !graph_launched))) {
+         if (do_ple) {
+             const Clock::time_point tp = Clock::now();
+             if (!ss.ple.table->gather_batch(ple_rows, (size_t) T, h_ple_, err)) return false;
+@@ -6897,7 +6904,13 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
+             ? (ar_off_ ? exec_tree_nr_[sel_long_][T] : exec_tree_[sel_long_][T])
+             : (ar_off_ ? exec_nr_[sel_long_][T] : exec_[sel_long_][T]);
+         bp_state_.select_solo(has_active_tree(), ar_off_, sel_long_, T);
+-        launch_o.emplace(run_exec, cs_, device_, threaded_launch,
++        bool threaded = threaded_launch;
++#if defined(STRATA_HYBRID)
++        // A graph on a HIP ordinal launches on its service thread: the hipGraphLaunch lock rule that keeps the pure-HIP
++        // builds off the side-thread launch (the pure-HIP gate above).  A CUDA ordinal keeps the CUDA behavior.
++        if (strata_hybrid_is_hip_device(device_) != 0) threaded = false;
++#endif
++        launch_o.emplace(run_exec, cs_, device_, threaded,
+                          [this] { (void) release_gpu_waits(5000); });
+         const cudaError_t le = launch_o->status();
+         if (probe_this) {
+diff --git a/engine/src/prefill/moe_fused.cu b/engine/src/prefill/moe_fused.cu
+index 7b4832074ca..d09dda39e88 100644
+--- a/engine/src/prefill/moe_fused.cu
++++ b/engine/src/prefill/moe_fused.cu
+@@ -705,6 +705,18 @@ const DevInfo& dev_info() {
+ }  // namespace
+ 
+ bool built() { return true; }
++#if defined(STRATA_HYBRID)
++// 1000 plus the cc means this call ran the HIP compile of this file. The CUDA
++// compile returns the cc alone. dev_info() on the HIP compile queries
++// expert_w11_kernel, the gfx11 WMMA expert kernel.
++int hybrid_marker() {
++#if defined(__HIPCC__)
++    return 1000 + dev_info().cc;
++#else
++    return dev_info().cc;
++#endif
++}
++#endif
+ bool available() { return dev_info().cc >= 75; }
+ // 0.1.36: on by default for the Q2_0 pack (+13-23% prompts on an RTX 5070; teacher-forced against the FP16 path as
+ // close as MMQ at 8K and closer at 32K: phaseA-tests s18-tf); STRATA_PF_FUSED=0 keeps MMQ.  The native packs' kernels
+diff --git a/engine/src/prefill/prefill.cpp b/engine/src/prefill/prefill.cpp
+index 204b8b7c414..805442355ae 100644
+--- a/engine/src/prefill/prefill.cpp
++++ b/engine/src/prefill/prefill.cpp
+@@ -1280,7 +1280,8 @@ inline bool pf_pad() {
+         if (!(p && p[0] == '1' && g && g[0] == '1')) return false;
+         // The padded stride pays only for strata_pf_gemm_f16_ld, which is built for the gfx11 matrix cores.  On another
+         // card nothing takes a padded X (it used to end the engine: "a padded X ... needs STRATA_PF_PAD's path", #1237):
+-        // do not pad, and say so once.
++        // do not pad, and say so once.  In a hybrid build the host copy only ever sees the CUDA half - the padded product is compiled
++        // into the HIP half - so the padding stays pure-HIP.
+         if (!strata_pf_padded_gemm_available()) {
+             std::fprintf(stderr, "prefill gemm: STRATA_PF_PAD needs the padded gfx11 product, which this card does not run; "
+                                  "not padding\n");
+@@ -2876,10 +2877,18 @@ uint64_t moe_set_bytes(size_t T, int64_t n_expert, bool fused, int64_t tail = -1
+ // request; generate.cpp starts it on a thread before the expert arena loads, so it costs no start-up time, and
+ // Prefill::init waits for it.  The outputs go to scratch buffers of their own, so no later result changes.
+ // STRATA_PREFILL_WARM=0 turns it off.
++#if defined(STRATA_HYBRID)
++extern "C" int strata_hybrid_is_hip_device(int ordinal);
++#endif
+ void warm_gemm_libraries(int device) {
+     static const bool off = [] { const char* e = std::getenv("STRATA_PREFILL_WARM"); return e != nullptr && e[0] == '0'; }();
+     if (off) return;
+-#if defined(STRATA_USE_HIP)
++#if defined(STRATA_USE_HIP) || defined(STRATA_HYBRID)
++#if defined(STRATA_HYBRID)
++    // The NVIDIA card keeps the CUDA build's no-op. Warm the AMD card. cuBLAS and
++    // hipBLAS do not share the library state that #3204 measured across two AMD archs.
++    if (!strata_hybrid_is_hip_device(device)) return;
++#else
+     // #3204: not when the process sees cards of more than one architecture (gfx1151 + gfx1201: prompts -25%); see
+     // warm_policy.hpp.  STRATA_PREFILL_WARM=1 asks for it anyway.
+     static const bool arch_ok = [] {
+@@ -2936,6 +2945,9 @@ void warm_gemm_libraries(int device) {
+     if (ok)
+         std::fprintf(stderr, "strata prefill: warmed the BF16 and FP16 GEMM libraries on GPU %d in %.0f ms (STRATA_PREFILL_WARM=0 skips)\n",
+                      device, std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count());
++#else
++    (void) device;
++#endif
+ }
+ 
+ bool Prefill::init(const core::WeightTable& wt, const core::ModelGeometry& g, core::SessionState& ss,
+diff --git a/engine/src/program/generate.cpp b/engine/src/program/generate.cpp
+index 27613bf12b5..32823257c97 100644
+--- a/engine/src/program/generate.cpp
++++ b/engine/src/program/generate.cpp
+@@ -472,6 +472,12 @@ struct R9700TeacherDumper {
+     }
+     ~R9700TeacherDumper() { end_request(); }
+ };
++#if defined(STRATA_HYBRID)
++extern "C" int strata_hybrid_device_count();
++extern "C" int strata_hybrid_hip_overflow();
++extern "C" int strata_hybrid_is_hip_device(int ordinal);
++extern "C" const char* strata_hybrid_arch(int ordinal);
++#endif
+ 
+ // logprobs=K / allowed=...: one `LP` line for the token just emitted, from `ver`'s head
+ // logits for the window row it came from (before sampling, penalties and temperature).
+@@ -3259,6 +3265,22 @@ static bool pcie_auto_split_ok() {
+     return on;
+ }
+ 
++#if defined(STRATA_HYBRID)
++// The CUDA host's device properties leave gcnArchName empty on a HIP ordinal,
++// so the gfx12 checks read the name the HIP runtime reported.
++static bool hybrid_hip_device() {
++    int dev = 0;
++    if (cudaGetDevice(&dev) != cudaSuccess) return false;
++    return strata_hybrid_is_hip_device(dev) != 0;
++}
++static const char* hybrid_gcn_arch() {
++    int dev = 0;
++    if (cudaGetDevice(&dev) != cudaSuccess || !strata_hybrid_is_hip_device(dev)) return "";
++    const char* arch = strata_hybrid_arch(dev);
++    return arch != nullptr ? arch : "";
++}
++#endif
++
+ // 0.1.43: the HIP defaults of the decode speed push (route tail skip, measured PCIe share) were measured on gfx1201 (Radeon AI PRO
+ // R9700) and apply on gfx1200 / gfx1201 only; every other AMD part (gfx11, gfx906, ...) keeps its earlier behaviour.  CUDA: always true.
+ [[maybe_unused]] static bool decode_defaults_arch_ok() {
+@@ -3267,6 +3289,9 @@ static bool pcie_auto_split_ok() {
+     cudaDeviceProp p{};
+     return cudaGetDevice(&dev) == cudaSuccess && cudaGetDeviceProperties(&p, dev) == cudaSuccess &&
+            strata::kernels::gfx_arch_is_gfx12_wmma(p.gcnArchName);
++#elif defined(STRATA_HYBRID)
++    // An NVIDIA primary keeps the CUDA default. A HIP primary matches pure HIP.
++    return !hybrid_hip_device() || strata::kernels::gfx_arch_is_gfx12_wmma(hybrid_gcn_arch());
+ #else
+     return true;
+ #endif
+@@ -3277,6 +3302,8 @@ static bool pcie_auto_split_ok() {
+ [[maybe_unused]] static bool mtp_first_default_on() {
+ #if defined(STRATA_USE_HIP)
+     return decode_defaults_arch_ok();
++#elif defined(STRATA_HYBRID)
++    return hybrid_hip_device() && decode_defaults_arch_ok();
+ #else
+     return false;
+ #endif
+@@ -3322,6 +3349,10 @@ static bool pcie_auto_split_ok() {
+         return strata::pcie_auto_hip_default(arch, spill_discrete_gpu(), strata::qwen_defaults_026(), pfd);
+     }();
+     return on;
++#elif defined(STRATA_HYBRID)
++    // An NVIDIA primary keeps the CUDA default.  A HIP primary matches pure HIP, on its own arch name.
++    if (!hybrid_hip_device()) return false;
++    return strata::pcie_auto_hip_default(hybrid_gcn_arch(), spill_discrete_gpu(), strata::qwen_defaults_026(), std::getenv("STRATA_PCIE_FRAC_DEFAULT"));
+ #else
+     return false;
+ #endif
+@@ -3915,7 +3946,7 @@ static double ple_direct_rows_per_s(strata::kernels::PleTable& t) {
+     return el > 0 ? (double) done / el : -1.0;
+ }
+ 
+-#if defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906)
++#if (defined(STRATA_USE_HIP) || defined(STRATA_HYBRID)) && !defined(STRATA_HIP_GFX906)
+ // The R9700 / RX 9000 "bimodal prompt speed" (0.2.0 known limit).  The runtime opens the process's hardware queues
+ // lazily, as the first stream of each kind is used, and the kernel's scheduler (MES) puts a queue on one of the
+ // card's compute pipes when the queue first gets work.  The loader threads reach their streams in a different order
+@@ -3928,23 +3959,36 @@ static double ple_direct_rows_per_s(strata::kernels::PleTable& t) {
+ //   decode 2 to 3.6% and two expert slots, four normal ones did not even fix the starts.
+ //   STRATA_HIP_QUEUE_PRIME unset: gfx1200 / gfx1201 on Linux only, "nn" (not when GPU_MAX_HW_QUEUES is 1 or 2, #3480); "0": off; any other string is a spec
+ //   ('n' = a stream at the default priority, 'h' = at the highest) for experiments on other cards.
++//   Hybrid (the opt-in CUDA+HIP build): the AMD scheduler's rule, so it primes only when the primary device is a HIP ordinal.
+ static void prime_hw_queues() {
+     const char* env = ::strata::program::RuntimeConfig::value("STRATA_HIP_QUEUE_PRIME");
+     if (env != nullptr && std::strcmp(env, "0") == 0) return;
+     const char* pv = ::strata::program::RuntimeConfig::value("STRATA_PRIMARY_DEVICE");
+     const int dev = pv != nullptr && std::atoi(pv) > 0 ? std::atoi(pv) : 0;
++#if defined(STRATA_HYBRID)
++    // An NVIDIA primary keeps its CUDA path (the priming is the AMD MES scheduler's), and the ordinal space here is the
++    // combined one --gpu names: the wrapped cudaGetDeviceCount reports the CUDA cards only.
++    if (strata_hybrid_is_hip_device(dev) == 0) return;
++    if (dev >= strata_hybrid_device_count()) return;
++#else
+     int n_dev = 0;
+     if (cudaGetDeviceCount(&n_dev) != cudaSuccess || dev >= n_dev) { (void) cudaGetLastError(); return; }
++#endif
+     const char* spec = env != nullptr && env[0] != 0 ? env : nullptr;
+     if (spec == nullptr) {
+ #if defined(_WIN32)
+         return;
++#else
++#if defined(STRATA_HYBRID)
++        // The CUDA-side properties of a HIP ordinal carry no gcnArchName; read the name the HIP runtime reported.
++        if (!strata::kernels::gfx_arch_is_gfx12(strata_hybrid_arch(dev))) return;
+ #else
+         cudaDeviceProp prop{};
+         if (cudaGetDeviceProperties(&prop, dev) != cudaSuccess || !strata::kernels::gfx_arch_is_gfx12(prop.gcnArchName)) {
+             (void) cudaGetLastError();
+             return;
+         }
++#endif
+         // #3480: with the runtime capped to two hardware queues (GPU_MAX_HW_QUEUES=1 or 2, the user's own setting) the two
+         // primed queues are all of them: the high-priority draft stream and the side stream share them and a 4K prompt
+         // reads 39% slower (RX 9060 XT, 681-753 against 1188-1238 tok/s).  Not primed then; a spec in
+@@ -3958,16 +4002,30 @@ static void prime_hw_queues() {
+         spec = "nn";
+ #endif
+     }
++#if defined(STRATA_HYBRID)
++    // Always set the device in a hybrid build: the wrapped calls below then reach the HIP runtime for this HIP ordinal.
++    if (cudaSetDevice(dev) != cudaSuccess) { (void) cudaGetLastError(); return; }
++#else
+     if (dev != 0 && cudaSetDevice(dev) != cudaSuccess) { (void) cudaGetLastError(); return; }
++#endif
+     void* buf = nullptr;
+     if (cudaMalloc(&buf, 256) != cudaSuccess) { (void) cudaGetLastError(); return; }
+     int lo = 0, hi = 0;
++#if defined(STRATA_HYBRID)
++    const bool have_prio = cudaDeviceGetStreamPriorityRange(&lo, &hi) == cudaSuccess;   // wrapped: reaches the HIP runtime
++#else
+     const bool have_prio = hipDeviceGetStreamPriorityRange(&lo, &hi) == hipSuccess;
++#endif
+     std::vector<cudaStream_t> ss;
+     for (const char* c = spec; *c != 0; ++c) {
+         cudaStream_t s = nullptr;
++#if defined(STRATA_HYBRID)
++        const bool ok = (*c == 'h' && have_prio) ? cudaStreamCreateWithPriority(&s, cudaStreamNonBlocking, hi) == cudaSuccess
++                                                  : cudaStreamCreateWithFlags(&s, cudaStreamNonBlocking) == cudaSuccess;
++#else
+         const bool ok = (*c == 'h' && have_prio) ? hipStreamCreateWithPriority(&s, hipStreamNonBlocking, hi) == hipSuccess
+-                                                 : cudaStreamCreateWithFlags(&s, cudaStreamNonBlocking) == cudaSuccess;
++                                                  : cudaStreamCreateWithFlags(&s, cudaStreamNonBlocking) == cudaSuccess;
++#endif
+         if (!ok) continue;
+         cudaMemsetAsync(buf, 0, 256, s);
+         cudaStreamSynchronize(s);
+@@ -4241,6 +4299,13 @@ int main(int argc, char** argv) {
+             std::printf("strata %s\n", STRATA_VERSION);
+             return 0;
+         }
++#if defined(STRATA_HYBRID)
++        // Runs the fused-expert host on device 0 and on the HIP ordinal, then exits.
++        if (std::strcmp(argv[i], "--hip-probe") == 0) {
++            extern int strata_hip_probe();
++            return strata_hip_probe();
++        }
++#endif
+         // `strata --families`: the GGUF architectures this build runs (setup asks before it installs one)
+         if (std::strcmp(argv[i], "--families") == 0) {
+             // hy_v4_flash only where STRATA_HY4_FLASH_RUNS is defined (not STRATA_HAVE_HY4_FLASH): the NVIDIA (CUDA) builds with
+@@ -4454,7 +4519,7 @@ int main(int argc, char** argv) {
+ #endif
+         break;   // the first model flag decides; Flash-Next and anything unknown go on into this engine
+     }
+-#if defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906)
++#if (defined(STRATA_USE_HIP) || defined(STRATA_HYBRID)) && !defined(STRATA_HIP_GFX906)
+     // #5162 / #5649 / #5718 / #6127: ROCm/TheRock dynamic queue assignment can colocate prompt H2D copy streams
+     // onto the compute queue after a decode request (dropping prompt speed 10-25%, copy/kernel overlap -> 0.00 s)
+     // and can stall blocked queues (ROCm/rocm-systems#9249). Must be set before the first HIP API call.
+@@ -4469,7 +4534,7 @@ int main(int argc, char** argv) {
+ #endif
+         }
+     }
+-    prime_hw_queues();
++    prime_hw_queues();   // the function itself stands aside unless a hybrid primary is a HIP ordinal
+ #endif
+     Options o;
+     bool have_tokens = false;
+@@ -5172,6 +5237,41 @@ int main(int argc, char** argv) {
+     strata::spec::SuffixDrafter::set_v3_default(false);
+     strata::spec::SuffixDrafter::set_sam_default(strata::core::r9700_q4_draft_part("STRATA_R9700_Q4_SAM", true) || strata::core::kqp_amd_active());     // 128K Incremental SAM (off unless STRATA_R9700_Q4=1 or STRATA_KQP_R9700/STRIX)
+ #endif  // STRATA_GPU_METAL / STRATA_RTX30_CUDA
++
++#if defined(STRATA_HYBRID)
++    // Device 0 is the card this block sees, as on a pure HIP build. A hybrid
++    // property read does not carry gcnArchName.
++    if (strata_hybrid_is_hip_device(0)) {
++        cudaDeviceProp ad{};
++        if (cudaGetDeviceProperties(&ad, 0) == cudaSuccess) {
++            const char* arch = strata_hybrid_arch(0);
++            if (arch == nullptr) arch = "";
++            bool all_igpu = ad.integrated != 0;
++            const int ndev = strata_hybrid_device_count();
++            if (all_igpu && ndev > 1) {
++                for (int d = 1; d < ndev && d < 64; ++d) {
++                    const char* oa = strata_hybrid_is_hip_device(d) ? strata_hybrid_arch(d) : "";
++                    if (oa == nullptr) oa = "";
++                    cudaDeviceProp od{};
++                    if (!strata_hybrid_is_hip_device(d) || cudaGetDeviceProperties(&od, d) != cudaSuccess ||
++                        od.integrated == 0 || std::strncmp(oa, arch, 7) != 0) {
++                        all_igpu = false;
++                        (void) cudaGetLastError();
++                        break;
++                    }
++                }
++            }
++            strata::core::apply_arch_defaults(arch, all_igpu);
++#if defined(_WIN32)
++            const bool win_host = true;
++#else
++            const bool win_host = false;
++#endif
++            if (strata::core::igpu_uma_arena_default(arch, all_igpu, win_host))
++                strata::core::arena_uma_no_register_flag().store(true);
++        } else (void) cudaGetLastError();
++    }
++#endif
+     const bool user_device_hits_env = (std::getenv("STRATA_VERIFY_DEVICE_HITS") != nullptr);
+     bool auto_device_hits_env = false;
+     (void) auto_device_hits_env;
+@@ -5437,6 +5537,20 @@ int main(int argc, char** argv) {
+         if (o.prefill_chunk > cap) o.prefill_chunk = cap;
+     }
+ #endif
++#if defined(STRATA_HYBRID) && !defined(_WIN32)
++    if (o.prefill_auto_bare && o.prefill_auto_cap == 0 && strata_hybrid_is_hip_device(0)) {
++        const char* c0 = std::getenv("STRATA_GFX12_CHUNK");
++        const char* d0 = std::getenv("STRATA_GFX12_DEFAULTS");
++        const char* arch = strata_hybrid_arch(0);
++        if (!(c0 != nullptr && c0[0] == '0') && !(d0 != nullptr && d0[0] == '0') &&
++            strata::kernels::gfx_arch_is_gfx12(arch)) {
++            o.prefill_auto_max = 16384;
++            o.prefill_chunk = 16384;
++            o.prefill_gfx12_16k = true;
++            std::fprintf(stderr, "strata generate: gfx12: --prefill auto may take chunks up to 16384 (STRATA_GFX12_CHUNK=0 keeps 8192)\n");
++        }
++    }
++#endif
+ #if defined(STRATA_HIP_GFX906)
+     {   // #1728: the gfx906 build's kernels assume 64-lane waves; on a wave32 card they would fault or give wrong
+         // numbers, so say so before the first launch (the ready-made wave32 engine is the one for those cards)
+@@ -5760,6 +5874,21 @@ int main(int argc, char** argv) {
+         }
+     }
+ #endif
++    const auto visible_devices = [] {
++#if defined(STRATA_HYBRID)
++        if (const int extra = strata_hybrid_hip_overflow(); extra > 8) return -extra;
++        const int n = strata_hybrid_device_count();
++        if (n < 0) return n;
++        return n > 0 ? n : 0;
++#else
++        int n = 0;
++        if (cudaGetDeviceCount(&n) != cudaSuccess || n < 0) {
++            cudaGetLastError();
++            return 0;
++        }
++        return n;
++#endif
++    };
+     // parking with --layer-split saves every stage (SavedConversation::stage_images)
+     // Layer split (multi-GPU): the later stages run layers [K_i, K_i+1) on their own GPUs (--split-device, default
+     // the next visible ones); "auto" places the K from each GPU's free VRAM once the weights are in (below).  KV
+@@ -5793,9 +5922,12 @@ int main(int argc, char** argv) {
+     std::vector<int> split_devs;
+     bool split_auto = false, split_same = false;
+     if (!o.layer_split.empty()) {
+-        int n_dev = 1;
+-        if (cudaGetDeviceCount(&n_dev) != cudaSuccess || n_dev < 1) n_dev = 1;
+-        cudaGetLastError();
++        int n_dev = visible_devices();
++        if (n_dev < 0) {
++            std::fprintf(stderr, "strata hybrid: %d HIP devices; this build supports 8\n", -n_dev);
++            return 2;
++        }
++        if (n_dev < 1) n_dev = 1;
+         auto ints = [](const std::string& str, auto& out) -> bool {
+             using V = typename std::decay_t<decltype(out)>::value_type;
+             size_t a = 0;
+@@ -5892,6 +6024,21 @@ int main(int argc, char** argv) {
+     // the helper-GPU expert caches (--expert-cache-remote, docs/SECOND_GPU.md): CUDA1..3 on one GPU; with a layer
+     // split, the visible GPUs no stage runs on, in order
+     int remote_dev[3] = {1, 2, 3};
++#if defined(STRATA_HYBRID)
++    {
++        // Every visible device except the primary, CUDA and HIP. A HIP-only
++        // list drops a spare NVIDIA GPU, including on a CUDA-only machine.
++        const int n_vis = visible_devices();
++        if (n_vis < 0) {
++            std::fprintf(stderr, "strata hybrid: %d HIP devices; this build supports 8\n", -n_vis);
++            return 2;
++        }
++        int k = 0;
++        for (int d = 0; d < n_vis && k < 3; ++d)
++            if (d != primary_device) remote_dev[k++] = d;
++        for (; k < 3; ++k) remote_dev[k] = -1;
++    }
++#else
+     if (primary_device != 0) {
+         // STRATA_PRIMARY_DEVICE: the helpers are the visible devices except the primary, in order
+         int n_vis = 1;
+@@ -5902,6 +6049,7 @@ int main(int argc, char** argv) {
+             if (d != primary_device) remote_dev[k++] = d;
+         for (; k < 3; ++k) remote_dev[k] = -1;
+     }
++#endif
+     if (multi_gpu) {
+         if (o.expert_profile.empty()) {
+             std::fprintf(stderr, "strata generate: a layer split across GPUs needs --expert-profile\n");
+@@ -5961,14 +6109,18 @@ int main(int argc, char** argv) {
+                              why.c_str());
+             }
+         }
+-        int n_vis = 1;
+-        if (cudaGetDeviceCount(&n_vis) != cudaSuccess || n_vis < 1) n_vis = 1;
+-        cudaGetLastError();
++        int n_vis = visible_devices();
++        if (n_vis < 0) {
++            std::fprintf(stderr, "strata hybrid: %d HIP devices; this build supports 8\n", -n_vis);
++            return 2;
++        }
++        if (n_vis < 1) n_vis = 1;
+         int next_free = 1;
+         for (int r = 0; r < 3; ++r) {
+             if (o.expert_cache_remote[(size_t) r] <= 0) continue;
+             while (next_free < n_vis &&
+-                   std::find(split_devs.begin(), split_devs.end(), next_free) != split_devs.end()) ++next_free;
++                   std::find(split_devs.begin(), split_devs.end(), next_free) != split_devs.end())
++                ++next_free;
+             if (next_free >= n_vis) {
+                 std::fprintf(stderr, "strata generate: --expert-cache-remote with a layer split needs a GPU that runs no "
+                                      "stage (%d visible, %zu used by the split)\n", n_vis, split_devs.size() + 1);
+@@ -5981,7 +6133,7 @@ int main(int argc, char** argv) {
+         std::fprintf(stderr, "strata generate: layer split across %zu GPUs: CUDA0, then CUDA%s (split %s)\n",
+                      split_devs.size() + 1, devs.c_str(), o.layer_split.c_str());
+     }
+-#if defined(STRATA_USE_HIP)
++#if defined(STRATA_USE_HIP) || defined(STRATA_HYBRID)
+     {
+         // every GPU this run uses must be an architecture the binary has code for (a gfx1100 build on a gfx1201
+         // card would otherwise fail later with "invalid device function")
+@@ -6596,8 +6748,12 @@ int main(int argc, char** argv) {
+     // arena all follow it).  Every other device switch in the engine saves and restores the current
+     // device, so this single call is where the primary is picked.
+     if (primary_device != 0) {
+-        int n_vis = 0;
+-        if (cudaGetDeviceCount(&n_vis) != cudaSuccess || primary_device >= n_vis) {
++        int n_vis = visible_devices();
++        if (n_vis < 0) {
++            std::fprintf(stderr, "strata hybrid: %d HIP devices; this build supports 8\n", -n_vis);
++            return 2;
++        }
++        if (primary_device >= n_vis) {
+             cudaGetLastError();
+             std::fprintf(stderr, "strata generate: STRATA_PRIMARY_DEVICE=%d: no such visible device (%d visible)\n",
+                          primary_device, n_vis);
+@@ -6740,7 +6896,10 @@ int main(int argc, char** argv) {
+         // STRATA_PCIE_FRAC_DEFAULT=old keep the x16 share measured for them.
+         const double base = strata::pcie_start_frac(nvfp4_pack, native_pack, pcie_share_gfx12_default(), pf_old, strata::qwen_defaults_026());
+         std::string bursts;
+-#if !defined(STRATA_USE_HIP) && defined(_WIN32)
++#if defined(STRATA_HYBRID)
++        // A HIP primary matches pure HIP: the canonical pack is not probed and does not refine.
++        const bool pf_old_canon = pf_old || hybrid_hip_device();
++#elif !defined(STRATA_USE_HIP) && defined(_WIN32)
+         // Windows: opt-in (STRATA_PCIE_AUTO_CANON=1); an RTX 5070 decoded a short Q2_0 answer 3% slower with it, code 2.5% faster
+         const char* pac = ::strata::program::RuntimeConfig::value("STRATA_PCIE_AUTO_CANON");
+         const bool pf_old_canon = pf_old || !(pac != nullptr && pac[0] == '1');
+@@ -6756,11 +6915,17 @@ int main(int argc, char** argv) {
+             o.pcie_frac = base;
+         } else if (!native_pack) {
+             o.pcie_frac = base;
++#if !defined(STRATA_USE_HIP)
++            // Pure HIP leaves this off. A hybrid HIP primary does too, and must not say the share will refine.
++#if defined(STRATA_HYBRID)
++            if (!hybrid_hip_device())
++#endif
++            {
+             std::fprintf(stderr, "strata generate: PCIe probe: %.1f GB/s host->device (best of %s); the canonical pack "
+                                  "starts at pcie_frac %.2f and refines it from the CPU pool's speed\n", bw, bursts.c_str(), base);
+-#if !defined(STRATA_USE_HIP)
+             o.pcie_frac_auto = o.layer_split.empty();
+             o.pcie_probe_gbps = bw;
++            }
+ #endif
+         } else if (bw > 0.0) {
+             const bool fast_link = o.layer_split.empty() && pcie_fast_link_enabled() && bw >= strata::kPcieFastLinkMinGbps;
+@@ -8150,6 +8315,8 @@ int main(int argc, char** argv) {
+         bool on = o.serve && multi_gpu && !split_same && split_devs.size() + 1 >= min_st && !(ae != nullptr && std::atoi(ae) == 0);
+ #if defined(STRATA_USE_HIP)
+         on = on && decode_defaults_arch_ok();
++#elif defined(STRATA_HYBRID)
++        on = hybrid_hip_device() && on && decode_defaults_arch_ok();
+ #else
+         on = false;
+ #endif
+@@ -10966,6 +11133,10 @@ int main(int argc, char** argv) {
+                     if (cudaGetDeviceProperties(&dp, df2.device()) == cudaSuccess) {
+ #if defined(STRATA_USE_HIP)
+                         const bool uma = strata::kernels::gfx_arch_is_gfx1151(dp.gcnArchName);
++#elif defined(STRATA_HYBRID)
++                        // The CUDA-side properties of a HIP ordinal carry no gcnArchName; ask the HIP runtime for the name.
++                        const bool uma = strata_hybrid_is_hip_device(0) != 0 &&
++                                         strata::kernels::gfx_arch_is_gfx1151(strata_hybrid_arch(0));
+ #else
+                         const bool uma = false;
+ #endif
+@@ -11063,7 +11234,11 @@ int main(int argc, char** argv) {
+                             o.spec = cap;
+                         }
+ #if !defined(STRATA_USE_HIP)
+-                        if (o.draft_cap == 0 && strata::core::dflash2_small_nvidia(true, dp.totalGlobalMem))
++                        bool small_nvidia = strata::core::dflash2_small_nvidia(true, dp.totalGlobalMem);
++#if defined(STRATA_HYBRID)
++                        if (strata_hybrid_is_hip_device(0) != 0) small_nvidia = false;   // an AMD card in a hybrid build is not an NVIDIA card
++#endif
++                        if (o.draft_cap == 0 && small_nvidia)
+                             std::fprintf(stderr, "strata generate: --draft dflash2: on a 12 GB NVIDIA card the MTP drafter was faster in most measurements "
+                                                  "(code prompts at a window of 6 gained 3%%); continuing as asked\n");
+ #endif
+@@ -11401,6 +11576,13 @@ int main(int argc, char** argv) {
+         }
+ #endif
+ #else
++#if defined(STRATA_HYBRID)
++        if (named && strata_hybrid_is_hip_device(dev)) {
++            const char* arch = strata_hybrid_arch(dev);
++            std::fprintf(stderr, "strata generate: GPU %d: %s (%s)\n", dev, name, arch && arch[0] ? arch : "?");
++        } else
++#endif
++        {
+         const int cc = strata::cc_of(p.major, p.minor);
+         const bool vf_remap = !strata::emulated_cc() && strata::volta_forever_active() && p.major == 7 && p.minor == 5;
+         std::fprintf(stderr, "strata generate: GPU %d: %s, compute capability %d.%d%s%s\n", dev, name,
+@@ -11434,13 +11616,19 @@ int main(int argc, char** argv) {
+         if (named) g_warm_thr = std::thread([dev] { strata::prefill::warm_gemm_libraries(dev); });
+ #endif  // STRATA_RTX30_CUDA
+ #endif
++        }
++#endif
++#if defined(STRATA_HYBRID)
++        if (!(named && strata_hybrid_is_hip_device(dev)))
+ #endif
++        {
+         const std::string e = strata::core::device_code_error();
+         if (!e.empty()) {
+             std::fprintf(stderr, "strata generate: this engine has no code for %s (sm_%d%d): %s - rebuild it for this "
+                                  "card (setup does: START-HERE.bat --setup)\n", name, p.major, p.minor, e.c_str());
+             return 1;
+         }
++        }
+     }
+     strata::core::ArenaExpertSource arena_src;
+ #if defined(STRATA_HAVE_Q4S)
+@@ -12068,7 +12256,7 @@ int main(int argc, char** argv) {
+             }
+         }
+ #endif
+-#if defined(STRATA_USE_HIP) && !defined(_WIN32)
++#if (defined(STRATA_USE_HIP) || defined(STRATA_HYBRID)) && !defined(_WIN32)
+         {   // An integrated GPU's "free VRAM" is system RAM (the BIOS carve-out plus the GTT pool, nearly all of the RAM when the kernel was told
+             // ttm.pages_limit), and the cache copies experts into that same RAM on top of the arena: sized from the pool alone it can ask for
+             // more than the OS has left, and the OOM killer takes the engine or the desktop.  So the AUTO size counts that RAM once: the
+@@ -12281,7 +12469,7 @@ int main(int argc, char** argv) {
+                              "draft head%s) -> %d slots\n",
+                      (double) free_b / 1073741824.0, o.vram_reserve_mib, (long long) (mtp_bind >> 20),
+                      late_note.c_str(), o.expert_cache);
+-#if defined(STRATA_USE_HIP) && !defined(_WIN32)
++#if (defined(STRATA_USE_HIP) || defined(STRATA_HYBRID)) && !defined(_WIN32)
+         // An APU's "VRAM" is system RAM: the device-free figure above counts the whole GPU-addressable pool and does not
+         // subtract ordinary CPU allocations (the host expert arena), so a cache sized from it alone can ask the OOM killer
+         // for nearly all RAM (PR #895). A warning, not a cap: the cache stays as asked, and --expert-cache N chooses.
+@@ -12761,6 +12949,8 @@ int main(int argc, char** argv) {
+                         : o.vram_segment_mib < 64 ? "--vram-segment-mib is below 64" : nullptr;
+ #if defined(STRATA_USE_HIP)
+         if (why == nullptr) why = "it is NVIDIA-only for now";
++#elif defined(STRATA_HYBRID)
++        if (why == nullptr && hybrid_hip_device()) why = "it is NVIDIA-only for now";
+ #endif
+         if (why != nullptr) {
+             std::fprintf(stderr, "strata generate: --vram-elastic is off: %s\n", why);
+@@ -16364,6 +16554,20 @@ int main(int argc, char** argv) {
+             std::fprintf(stderr, "strata generate: CPU expert residency: %s\n", err.c_str());
+             return 1;
+         }
++#if defined(STRATA_HYBRID)
++        if (resident_ok && src.apu_ready()) {
++            bool any = false;
++            for (int r = 0; r < 3; ++r) {
++                if (o.expert_cache_remote[(size_t) r] <= 0) continue;
++                if (!strata_hybrid_is_hip_device(remote_dev[r])) continue;
++                remote_experts[(size_t) r].use_pinned(&src);
++                any = true;
++            }
++            if (any)
++                std::fprintf(stderr,
++                             "strata generate: pinned experts are computed on the HIP helper before the CPU\n");
++        }
++#endif
+         // #577: the unbuffered choice above was made before the RAM copy existed, from the budget asked for; now the
+         // copy is built, decide again from the RAM it really holds and the expert bytes outside it (on a 96 GB PC
+         // the file cache keeps those, and every refill after a prompt read the drive instead).  Windows and Linux: the
+@@ -27643,6 +27847,9 @@ int main(int argc, char** argv) {
+             // ms_begin/ms_wait are cumulative since boot; the log line used to print them next to per-request deltas,
+             // so the host time read as if it belonged to this request.  Take deltas here like every other column.
+             std::array<double, 3> begin_before{}, wait_before{};
++#if defined(STRATA_HYBRID)
++            std::array<int64_t, 3> pinned_before{};
++#endif
+             for (int r = 0; r < 3; ++r) if (o.expert_cache_remote[(size_t) r] > 0)
+             {
+                 remote_before[(size_t) r] = remote_experts[(size_t) r].computed();
+@@ -27651,6 +27858,9 @@ int main(int argc, char** argv) {
+                 full_before[(size_t) r] = remote_experts[(size_t) r].full_row_bytes();
+                 begin_before[(size_t) r] = remote_experts[(size_t) r].ms_begin();
+                 wait_before[(size_t) r] = remote_experts[(size_t) r].ms_wait();
++#if defined(STRATA_HYBRID)
++                pinned_before[(size_t) r] = remote_experts[(size_t) r].pinned_rows();
++#endif
+             }
+             cur = ids;
+             const Clock::time_point r0 = Clock::now();
+@@ -36479,6 +36689,14 @@ int main(int argc, char** argv) {
+                              (double) (remote_experts[(size_t) r].full_row_bytes() - full_before[(size_t) r]) / 1048576.0,
+                              remote_experts[(size_t) r].ms_begin() - begin_before[(size_t) r],
+                              remote_experts[(size_t) r].ms_wait() - wait_before[(size_t) r]);
++#if defined(STRATA_HYBRID)
++            for (int r = 0; r < 3; ++r) if (o.expert_cache_remote[(size_t) r] > 0) {
++                const int64_t pin_rows = remote_experts[(size_t) r].pinned_rows() - pinned_before[(size_t) r];
++                if (pin_rows > 0)
++                    std::fprintf(stderr, "strata serve: CUDA%d pinned RAM: %lld rows computed on the helper\n",
++                                 remote_dev[r], (long long) pin_rows);
++            }
++#endif
+             if (prefill_helper_src) {
+                 const uint64_t blobs = prefill_helper_src->helper_blobs(), bytes = prefill_helper_src->helper_bytes();
+                 std::fprintf(stderr, "strata serve: prefill helper source: %lld blobs / %.1f MiB taken from a helper's "
+diff --git a/engine/src/program/hip_probe.cpp b/engine/src/program/hip_probe.cpp
+new file mode 100644
+index 00000000000..4786fed7279
+--- /dev/null
++++ b/engine/src/program/hip_probe.cpp
+@@ -0,0 +1,68 @@
++// strata --hip-probe. Device 0 must stay on the nvcc host. The first HIP
++// ordinal must run the hipcc host: hybrid_marker() returns 1000 plus that
++// copy's device cc only when the HIP compile of moe_fused.cu ran.
++#include <cuda_runtime.h>
++
++#include <cstdio>
++
++#include "strata/kernels/gfx_arch.hpp"
++
++namespace strata::prefill::fused {
++int hybrid_marker();
++}
++
++extern "C" int strata_hybrid_device_count();
++extern "C" int strata_hybrid_is_hip_device(int ordinal);
++extern "C" const char* strata_hybrid_arch(int ordinal);
++
++int strata_hip_probe() {
++    cudaError_t e = cudaSetDevice(0);
++    if (e != cudaSuccess) {
++        std::fprintf(stderr, "strata hip probe: cudaSetDevice(0): %s\n", cudaGetErrorString(e));
++        return 1;
++    }
++    const int cuda_marker = strata::prefill::fused::hybrid_marker();
++    std::fprintf(stderr, "strata hip probe: device 0 marker %d\n", cuda_marker);
++    if (cuda_marker >= 1000 || strata_hybrid_is_hip_device(0)) {
++        std::fprintf(stderr, "strata hip probe: device 0 ran the HIP host\n");
++        return 2;
++    }
++
++    int hip_ord = -1;
++    const int n = strata_hybrid_device_count();
++    if (n < 0) {
++        std::fprintf(stderr, "strata hip probe: %d HIP devices; this build supports 8\n", -n);
++        return 1;
++    }
++    for (int i = 1; i < n; ++i) {
++        if (strata_hybrid_is_hip_device(i)) {
++            hip_ord = i;
++            break;
++        }
++    }
++    if (hip_ord < 0) {
++        std::fprintf(stderr, "strata hip probe: no HIP device\n");
++        return 1;
++    }
++    e = cudaSetDevice(hip_ord);
++    if (e != cudaSuccess) {
++        std::fprintf(stderr, "strata hip probe: cudaSetDevice(%d): %s\n", hip_ord, cudaGetErrorString(e));
++        return 1;
++    }
++    const int hip_marker = strata::prefill::fused::hybrid_marker();
++    std::fprintf(stderr, "strata hip probe: device %d marker %d\n", hip_ord, hip_marker);
++    if (hip_marker < 1000) {
++        std::fprintf(stderr, "strata hip probe: device %d ran the CUDA host\n", hip_ord);
++        return 3;
++    }
++    const int cc = hip_marker - 1000;
++    std::fprintf(stderr, "strata hip probe: HIP host ran, fused cc %d\n", cc);
++    // dev_info() reports the gfx11 WMMA expert kernel. gfx12 and the other
++    // AMD parts have no such kernel; the HIP host running is the check.
++    const char* arch = strata_hybrid_arch(hip_ord);
++    if (strata::kernels::gfx_arch_is_gfx11_wmma(arch) && cc < 75) {
++        std::fprintf(stderr, "strata hip probe: fused expert kernel is not available\n");
++        return 4;
++    }
++    return 0;
++}

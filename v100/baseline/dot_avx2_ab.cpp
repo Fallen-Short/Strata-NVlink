@@ -17,6 +17,8 @@
 //
 // Random bytes are legal enough to exercise every decode branch and are fed identically to both sides, so the
 // mismatch counter is a real 0-ULP check on random input (not an exhaustive proof); timing uses the same rows.
+#include <algorithm>
+#include <array>
 #include <chrono>
 #include <cmath>
 #include <cstdint>
@@ -87,16 +89,18 @@ static const Type kTypes[] = {
 #endif
 };
 
+static const int MT_ROWS = 32;   // rows covered by one dot_*_mt_avx2 call (r0..r1); the kernel tiles them 128 at a time
+
 struct Rows {
     int nb;
     size_t row_bytes;          // one weight row = nb blocks
-    std::vector<uint8_t> w;    // 4 weight rows for the x4/mt shapes
+    std::vector<uint8_t> w;    // MT_ROWS weight rows (mt reads all of them: r0..r1)
     std::vector<uint8_t> a;    // nt activation rows
     int nt;
     Rows(int nb_, int nt_, size_t wb, size_t ab, uint64_t seed) : nb(nb_), nt(nt_) {
         row_bytes = (size_t)nb * wb;
         std::mt19937_64 rng(seed);
-        w.assign(4 * row_bytes, 0);
+        w.assign((size_t)MT_ROWS * row_bytes, 0);
         a.assign((size_t)nt * nb * ab, 0);
         for (auto& c : w) c = (uint8_t)(rng() >> 17);
         for (auto& c : a) c = (uint8_t)(rng() >> 17);
@@ -151,6 +155,7 @@ int main(int argc, char** argv) {
 #ifndef DOTAB_PLAIN_ONLY
         // ---- 0-ULP checks on random blocks ----
         long bad_1 = 0, bad_x4 = 0, bad_mt = 0, nan_1 = 0, nan_x4 = 0, nan_mt = 0;
+        const long check_mt = std::min(check_rows, 20000L);   // MT_ROWS x nt oracle calls per iteration
         std::mt19937_64 rng(1234567ULL);
         for (long it = 0; it < check_rows; ++it) {
             // fresh blocks every iteration, so a kernel cannot memoise anything
@@ -169,17 +174,25 @@ int main(int argc, char** argv) {
                 const int c4 = classify(o4[k], p4[k]);
                 if (c4 == 1) ++nan_x4; else if (c4 == 2) ++bad_x4;
             }
-            float om[16], pm[16];
+            // mt(n, w, row_bytes, acts[], nt, out[], r0, r1, scale) writes out[t][i] = dot(row r0+i, act t) * scale,
+            // i.e. one float per (row, token) - MT_ROWS x nt dots per call. Earlier versions handed it one float per
+            // token and asked for 64 rows, which is a buffer overrun in both directions and made its numbers garbage.
+            if (it < check_mt) {
+            std::array<std::array<float, MT_ROWS>, 16> om2;
             const void* acts[16];
             float* outs[16];
-            for (int k = 0; k < nt; ++k) { acts[k] = r.act(k); outs[k] = &om[k]; }
-            for (int k = 0; k < nt; ++k) om[k] = 0;
-            t.mt(n, r.w.data(), r.row_bytes, acts, nt, outs, 0, nt, 1.0f);
+            for (int k = 0; k < nt; ++k) { acts[k] = r.act(k); outs[k] = om2[k].data(); }
+            const long check_mt = check_rows < 20000 ? check_rows : 20000;   // MT_ROWS x nt oracle calls per iteration
+            for (int k = 0; k < nt; ++k) for (int i = 0; i < MT_ROWS; ++i) om2[k][i] = 0;
+            t.mt(n, r.w.data(), r.row_bytes, acts, nt, outs, 0, MT_ROWS, 1.0f);
             for (int k = 0; k < nt; ++k) {
-                pm[k] = 0;
-                t.plain(n, &pm[k], r.row(0), r.act(k));
-                const int cm = classify(om[k], pm[k]);
-                if (cm == 1) ++nan_mt; else if (cm == 2) ++bad_mt;
+                for (int i = 0; i < MT_ROWS; ++i) {
+                    float pm = 0;
+                    t.plain(n, &pm, r.row(i), r.act(k));
+                    const int cm = classify(om2[k][i], pm);
+                    if (cm == 1) ++nan_mt; else if (cm == 2) ++bad_mt;
+                }
+            }
             }
         }
 
@@ -189,11 +202,12 @@ int main(int argc, char** argv) {
         double ns_opt = best_ns(reps, iters, [&] { t.opt(n, &sink, r.row(0), r.act(0)); });
         float o4[4];
         double ns_x4 = best_ns(reps, iters, [&] { t.x4(n, o4, r.w.data(), r.row_bytes, r.act(0)); }) / 4.0;
+        std::array<std::array<float, MT_ROWS>, 16> om2;
         const void* acts[16];
         float* outs[16];
-        float om[16];
-        for (int k = 0; k < nt; ++k) { acts[k] = r.act(k); outs[k] = &om[k]; }
-        double ns_mt = best_ns(reps, iters, [&] { t.mt(n, r.w.data(), r.row_bytes, acts, nt, outs, 0, nt, 1.0f); }) / (double)nt;
+        for (int k = 0; k < nt; ++k) { acts[k] = r.act(k); outs[k] = om2[k].data(); }
+        double ns_mt = best_ns(reps, iters, [&] { t.mt(n, r.w.data(), r.row_bytes, acts, nt, outs, 0, MT_ROWS, 1.0f); })
+                       / (double)(MT_ROWS * nt);
         std::printf("%-8s nb=%d n=%d plain=%.1f opt=%.1f x4perrow=%.1f mtperrow=%.1f | ulp_bad_opt=%ld ulp_bad_x4=%ld ulp_bad_mt=%ld nan_only_opt=%ld nan_only_x4=%ld nan_only_mt=%ld\n",
                     t.name, nb, n, ns_plain, ns_opt, ns_x4, ns_mt, bad_1, bad_x4, bad_mt, nan_1, nan_x4, nan_mt);
         if (sink == 12345.678f) std::printf("  (sink)\n");
