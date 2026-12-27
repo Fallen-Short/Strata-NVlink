@@ -766,7 +766,10 @@ half of base) and prefill lands **+17.2% over base**. With auto-grow to 256 slot
 `S=1` and pays one upload set per 4K chunk.
 
 Recommendation for this rig: hold `NCX_PP_STAGE=64` in the b0 (and later b1) arms - it is one `--env`, no rebuild -
-and upstream a note on #10671 that its auto-grow must not eat the `pp_lm` super-batch headroom on 16 GB cards.
+and upstream a note on #10671 that its auto-grow must not eat the `pp_lm` super-batch headroom on 16 GB cards
+(**done** — comment posted 2026-12-27 with the table above and three possible caps:
+<https://github.com/Niko1221/Strata/pull/10671#issuecomment-8122404142>; the Volta-trio validation comments
+#11306/#11307/#11308 are linked from `upstream/STATUS.md`).
 Remaining check before this becomes the default arm: rerun with `BENCH_IDS=4096,16384` under the env to confirm
 the 4K prefill (552.9 in plain b0, 545.1 in base) is also unaffected.
 
