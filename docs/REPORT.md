@@ -1441,3 +1441,50 @@ Consequences, stated plainly:
 Artifacts: box branch work for the v0.2.44 series lives on the box clone (`~/Strata-NVlink`, branch with the 7
 re-exported patches + BUILD_NOTES); images `strata-exp:v44`, `strata-exp:v44a`; harness fix in
 `v100/baseline/bench.sh`; measurement driver `v100/baseline/fb_suite.sh`.
+
+### 9.18 Batch 4 closes as inert-elsewhere, and the §9.16 decode gap was our own measurement knob
+
+**Batch 4, final disposition** (no new accepted patch, no new image — the §9.15 triage held when checked against
+the code, not just the file lists):
+
+| PR | verdict on this box |
+|---|---|
+| #11204 | **inert on CUDA.** It *removes* the `#if defined(STRATA_HAVE_Q4S)` guard around the "spend free VRAM before RAM" path and replaces it with `use_free_vram = tail_enabled && native_pack && use_df2`, `tail_enabled` being the HIP-gated switch (its throughput evidence is `RX 6800 + MI50`). With Q4S absent and no HIP, `use_free_vram` is false → `need_from_cache == need`, i.e. the old behaviour. The `expert_pool_dispatch_multi` "fix" is a `(uint8_t)` cast — cosmetic. |
+| #10861 | **inert on CUDA.** Hybrid HIP host-trampoline machinery, HIP-gated throughout (`-DSTRATA_HYBRID=ON`, and it refuses `gfx906`). |
+| #8124 | parked on rebase cost (§6.1) — collides inside §9.12's `verify.cpp` hunks; its only parity/throughput evidence is AMD. |
+| #11236 | closed in §9.15 (verified CPU win, unreachable for our GPU-resident regime; comment posted upstream). |
+| #11014 / #10492 | Blackwell- and Pascal-specific; not our arch. **Note:** our local `v100/patches/pr11014.patch` is a *corrupt/empty* file (64 bytes, `git apply` refuses) — do not treat the local copy as the upstream artifact; the real one is the 4.6 KB PR diff. |
+
+Nothing in Batch 4 was worth a build here. That is a legitimate batch outcome, not a deferral.
+
+**Batch 5 — is our patched stack slower at decode?** §9.16 recorded stock v0.2.44 at 61.18 decode tok/s against
+our patched `b1` at 57.26, which contradicts §9.6's "decode flat" finding, so it was measured properly: the
+accepted harness (`first_bench.sh --mode bench`), `BENCH_IDS=4096,16384`, **`BENCH_GEN=512`**, one round per arm,
+`~/v100/logs/fb-decode.log` + `fb-decode2.log`, results `~/strata-baseline/results/docker-fb2_*/`:
+
+| arm | decode tok/s | prefill 4096 | prefill 16384 | hit | expert bytes fetched (decode) |
+|---|---:|---:|---:|---:|---:|
+| `fb2_b1` — ours (v0.2.41 + all 14, `NCX_PP_STAGE=64`) | **67.36** | 585.7 | 1533.7 | 0.8014 | — |
+| `fb2_b1r` — ours, repeat | **67.32** | 586.6 | 1516.6 | 0.8014 | — |
+| `fb2_b0` — BASE unpatched (`NCX_PP_STAGE=64`) | **67.57** | 548.5 | 926.8 | 0.8073 | — |
+| `fb2_v44` — stock v0.2.44 | **67.55** | 544.8 | 930.1 | 0.8074 | 23.758 GiB, 0 SSD reads |
+
+- **Decode parity confirmed**: ours 67.36/67.32 (two repeats agree to 0.06 %) vs unpatched 67.57 vs stock 67.55 —
+  a spread of **±0.3 %**, inside the ±1.8 % band. The 16K prefill story is unchanged (1533.7 / 1516.6 ours,
+  926.8 / 930.1 stock), so §9.16's "keep `BASE`" decision stands, now with no decode cost on either side.
+- **The §9.16 delta was a harness knob, not physics.** `BENCH_GEN` is the number of tokens decoded per bench
+  call; at `gen=128` our arm measured 57.26, at `gen=512` the same image measures 67.3 (**+17.5 %**) because short
+  decode runs are dominated by warm-up. Hit rate also climbs with it (0.7531 → 0.8014). Cross-arm decode
+  comparisons are therefore only valid with `BENCH_GEN` fixed and long enough to amortize warm-up; **use
+  `BENCH_GEN=512`** (the `run_container.sh` bench default is 128, which is fine for prefill and misleading for
+  decode). This also means earlier decode numbers taken at `gen=128` (§9.6's 59.09/60.22/60.19 and §9.16's
+  57.26/61.18) are comparable *with each other* only, and are understated in absolute terms.
+- Long-decode regime detail worth keeping: at `gen=512`, decode fetches 23.758 GiB of experts with **0 SSD
+  reads**, hit rate 0.807 — i.e. the host tier is doing its job at this prompt size and the §9.9 residency limit
+  is not yet the binding constraint here.
+
+Artifacts: drivers `v100/baseline/fb_suite.sh` (§9.16) and `v100/baseline/fb_decode.sh` (Batch 5 — the repo copy
+generalises the box script that produced these numbers, which sits at `~/v100/baseline/fb_decode.sh`),
+`BENCH_GEN` guidance added to `v100/baseline/docker/run_container.sh`'s bench section, logs
+`~/v100/logs/fb-{suite,decode,decode2}.log`, results
+`~/strata-baseline/results/docker-{fb_b1,fb_v44,fb_v44a,fb2_b1,fb2_b0,fb2_b1r,fb2_v44}/`.

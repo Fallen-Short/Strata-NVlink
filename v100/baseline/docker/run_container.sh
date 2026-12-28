@@ -38,6 +38,9 @@
 #        --root --env K=V (repeat) --volume HOST:CONT (repeat) --skip-build --skip-pull --preflight-only
 # Env knobs for --mode bench: NCX_EXTRA="--peer-pool" (extra ncx flags, word-split on purpose), ARM=<name>
 # (results dir/file without needing a new image tag), BENCH_IDS, BENCH_GEN.
+#   BENCH_GEN is the number of tokens DECODED per bench call, and decode_tok_s is measured over it: at the
+#   default 128 the figure is dominated by warm-up (the same image: 57.26 tok/s at gen=128 vs 67.3 at gen=512,
+#   report §9.18). Use BENCH_GEN=512 whenever decode is the column you care about; prefill is insensitive.
 #        --allow-non-volta --allow-busy --gpu-devices 1,2   (default: auto = every sm_70 card only,
 #        which keeps the Pascal Quadro off this rig out of the device list)
 #
