@@ -17,8 +17,11 @@ peer-less run.
 
 ---
 
- engine/src/nemochonk/ncx/ncx_main.cu | 6 ++++++
- 1 file changed, 6 insertions(+)
+ engine/src/nemochonk/ncx/ncx_main.cu | 9 ++++++++-
+ 1 file changed, 8 insertions(+), 1 deletion(-)
+
+(applied with `git apply -3 -p1` - see v100/baseline/docker/docker_build.sh:100 - so only the two
+hunks below matter; the text above them is preamble)
 
 --- a/engine/src/nemochonk/ncx/ncx_main.cu
 +++ b/engine/src/nemochonk/ncx/ncx_main.cu
