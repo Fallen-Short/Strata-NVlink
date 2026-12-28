@@ -28,6 +28,7 @@ GPUS="${GPUS:-1,2}"
 LENGTHS="1024 4096 16384 32768"
 GEN=96
 EXTRA=""                                      # extra ncx flags, e.g. --extra "--peer-pool" (word-split on purpose)
+ENVS=()                                       # repeatable --env KEY=VALUE, added per arm (e.g. NCX_PEER_STRICT=1)
 STARTED=0
 KEEP=0
 IMAGES=()
@@ -40,6 +41,7 @@ while [ $# -gt 0 ]; do
     --lengths) LENGTHS="$2"; shift 2;;
     --gen) GEN="$2"; shift 2;;
     --extra) EXTRA="$2"; shift 2;;
+    --env) ENVS+=("$2"); shift 2;;
     --pack) PACK="$2"; shift 2;;
     --name) NAME="$2"; shift 2;;
     --gpus) GPUS="$2"; shift 2;;
@@ -108,10 +110,15 @@ fi
 LIST="$ROOT/logs/decode-curve-$STAMP.list"; : > "$LIST"
 for img in "${IMAGES[@]}"; do
   EXTRA_ARR=(); [ -n "$EXTRA" ] && read -r -a EXTRA_ARR <<< "$EXTRA"
-  tag="$(echo "${img##*/}${EXTRA:+ $EXTRA}" | tr -c 'A-Za-z0-9._-' '_')"
+  EARGS=(); for kv in "${ENVS[@]+"${ENVS[@]}"}"; do EARGS+=(-e "$kv"); done
+  # the tag must include the envs: two arms can share image+flags and differ only by env (Batch 5's
+  # A/B/H arms do), and without this they would write over each other's log file.
+  env_tag=""; for kv in "${ENVS[@]+"${ENVS[@]}"}"; do env_tag="$env_tag $kv"; done
+  tag="$(echo "${img##*/}${EXTRA:+ $EXTRA}${env_tag}" | tr -c 'A-Za-z0-9._-' '_')"
   logf="$ROOT/logs/decode-curve-$STAMP-$tag.txt"
-  log "running $img"
+  log "running $img${env_tag:+ with $env_tag}"
   docker run --rm --runtime=nvidia -e "NVIDIA_VISIBLE_DEVICES=$GPUS" -e "NCX_PP_STAGE=${NCX_PP_STAGE:-64}" \
+    "${EARGS[@]+"${EARGS[@]}"}" \
     -v "$MODELS_HOST:/data" -v "$ROOT:$ROOT" --ulimit memlock=-1:-1 --shm-size=2g \
     "$img" gen --model "$PACK_IN" --ctx "$CTX" --peer-device 1 "${EXTRA_ARR[@]}" --prompts "$PFILE" \
       --max-prompts 999 --gen "$GEN" > "$logf" 2>&1
