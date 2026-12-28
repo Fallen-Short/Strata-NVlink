@@ -1,0 +1,25 @@
+# v0.2.44 pin arms - PRODUCTION REGIME (peer-device, no --peer-pool). Companion to arms.v44.tsv.
+#
+# Why this file exists: the first v44 run (label `v44`, arms.v44.tsv) put --peer-pool on all three arms, but the
+# container actually serving this box does not use it:
+#   docker inspect strata -> STRATA_SET=peer-device=1 peer-reserve-mib=600 spec=6 draft-conf=0.45
+#                            kv-resident=65536 STRATA_P2P_DECODE_SCATTER=1 STRATA_PF_PEER_STREAM=0
+#                            STRATA_PEER_HEAD_SPLIT=1 STRATA_Q8_INPLACE=1
+# i.e. peer-device=1 and NO peer-pool. That is the same regime §9.6 measured (b1 + NCX_PP_STAGE=64 = 1523.9 tok/s
+# at 16K, host-RAM expert tier 43.52 GiB), whereas the peer-pool arms topped out at ~530 tok/s (§9.1: peer-pool
+# costs 16-38 % of prefill and buys +16 % decode / -14 GiB RAM). Numbers are not comparable across the two files.
+#
+#   DOCKER_IMAGE=strata-exp: ~/v100/baseline/bench.sh --label v44pc \
+#       --pack /data/NemoChonk-Nano-95B/NemoChonk-Nano-95B-A7B-Ultra.strata \
+#       --arms ~/v100/baseline/arms.v44-solo.tsv --peer-device 1 \
+#       --sizes 4096,16384,24576 --ctx 32768 --rounds 2 --skip-kbench
+#
+# Expectations to check against, so a bad run is obvious:
+#   ref_b1 should reproduce §9.6's b1+pin (16K ~1523.9, 4K ~587, decode ~60.2, RAM ~43.5 GiB, hit ~0.753).
+#   v44 is the stock-v0.2.44 baseline; v44a adds the seven patches that survive the re-export.
+# bench.sh adds --peer-device itself, so the flag columns below stay empty except for the env pin.
+
+# name      binary(tag)  extra pack flags  extra env
+ref_b1	b1		NCX_PP_STAGE=64
+v44	v44		
+v44a	v44a		
