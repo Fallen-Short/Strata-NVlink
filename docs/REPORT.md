@@ -1549,3 +1549,74 @@ placement per §9.10's line, or (2) a patch lifting `|| peer` after teaching sta
 should be pitched upstream with this evidence first. One operational note either way: our drivers should pass
 `NCX_PEER_STRICT=1` when we intend a real peer split, otherwise a refused plan is indistinguishable from a
 single-card run.
+
+### 9.20 Batch 5: staged prefill *can* run with peer residency (gate lifted opt-in), but it is a prefill-for-decode trade
+
+Question (user, 2026-12-28): *can we build one process that uses one card for prefill and both cards for decode?*
+§9.19 said config cannot do it; this batch tests whether a minimal patch can. Plan doc lives on the box at
+`~/v100/PLAN-BATCH-5-HYBRID-PEER-STAGING.md`.
+
+**The gate.** `Engine::pp_begin()` declines to stage whenever a peer is live:
+`ncx_main.cu:3236` `… || tier.full || peer || !taps_dir.empty() || sub_cb || tier.nhot_active < 8 …`.
+Peer-owned expert groups are already excluded from everything staging touches (pool order erase
+`:2571–2578`, dispatch skip `:4066`), and `pp_end()` returns the borrowed slots (`:3440–3501`), so the
+combination looks unexercised rather than unsound. Asked upstream on `#10671` (comment
+[8142816199](https://github.com/Niko1221/Strata/pull/10671#issuecomment-8142816199)), then posted the
+measured result ([8152051701](https://github.com/Niko1221/Strata/pull/10671#issuecomment-8152051701)).
+
+**Patch** `v100/series/batch5/peer-stage/0001-*.patch`, opt-in:
+`|| peer` → `|| (peer && !getenv("NCX_PP_PEER_ALLOW"))`, plus a
+`[pp-pool] NOTE staging active WITH PEER RESIDENCY …` line so a trace cannot be misread as a peer-less run.
+Arm `strata-exp:ppp2` also carries a temporary refusal-reason print (not for upstream) that names which guard
+fired; it proved the guards after `peer` never refuse: `grep -c REFUSED` = 0 in every arm.
+
+**Harness bug that briefly faked the result.** `v100/baseline/bench.sh:200` word-splits the arms-file env
+column on **whitespace**; my comma-joined envs became a single `-e "NCX_PP_STAGE=64,NCX_PP_PEER_ALLOW=1"`, so
+`NCX_PP_PEER_ALLOW` was never set and the "hybrid" arms behaved as stock (`atof("64,…")` = 64 masked the
+`NCX_PP_STAGE` mistake). Verified directly:
+`docker run --rm -e "NCX_PP_STAGE=64,NCX_PP_PEER_ALLOW=1" --entrypoint /usr/bin/env strata-exp:ppp2 | grep NCX`
+→ one combined line. Blast radius audited (`grep -c ','` on non-comment lines of every `~/v100/baseline/arms.*.tsv`):
+only the Batch-5 file had commas, so no earlier batch conclusion changes. A second mistake of the same family:
+`b5_conf_window.sh` omitted **`--peer-device 1`** from the `bench.sh` CLI, so all three bench arms ran
+single-card staged (`results/b5conf/summary.json` shows `{'4096': ~587.6, '16384': ~1533.9}`, decode ~67.36,
+hit 0.8014, `ram 43.52` for all three, and `grep -c -i peer b5conf/ppp2_hybrid/r1/bench.err` = 0) — that bench
+phase is void; `~/v100/baseline/b5_refuse_window.sh:23` is the correct invocation.
+
+**What works (single round, ctx 32768, 4K/16K, gen 512, `results/b5r-*` and `results/b5link-no`):**
+
+| arm | decode tok/s | pp4096 | pp16384 | hit | RAM GiB | golden agg md5 |
+|---|---:|---:|---:|---:|---:|---|
+| `ppp2_solo` (staged, no peer) | 66.69 | 568.1 | 627.7 | 0.8014 | 43.53 | `810932278fcd` |
+| stock `--peer-pool` (`ALLOW` unset) | 74.46 | 498.0 | 535.2 | 0.8589 | — | `504832892e60` |
+| **hybrid** (`ALLOW=1`) | **74.81** | **560.9** | **1398.8** | **0.8741** | **29.12** | `b8f8cb14f1dd` |
+| hybrid + `NCX_PP_FRAC=0.95` | 74.83 | 581.9 | 1403.5 | 0.8741 | — | `11a9900deeea` |
+
+Proof both engines are simultaneously active: `experts: PEER-POOL (P2P), GPU1 14.56 GiB (4679 experts) +
+GPU0 POOL 9.47 GiB (2965 hot + 128 scratch, elastic VMM) + pinned RAM 27.65 GiB` plus
+`[pp-pool] prefill chunk 4096 (super 4096, S=1, decode 1024): 2.21 GiB borrowed from 796 hot slots (796 evicted, 27%), 139 stg groups, 1 ms`.
+Behaviour neutral: greedy token streams identical by token-column `diff` (whole-file md5s differ only in timing text).
+
+**But the win is not free, and `ncx bench` hides it.** Per-depth decode-curve (gen mode, ctx 16736, peer-pool in
+both, one round; `~/strata-baseline/logs/decode-curve-20261228-135853.json` vs `-140008.json`):
+
+| prompt depth | stock `--peer-pool` (pp / decode) | hybrid (`ALLOW=1`) (pp / decode) |
+|---|---|---|
+| 1K | 459.4 / 61.4 | 458.8 / 61.6 |
+| 4K | 556.4 / 60.8 | 593.3 / **45.2** |
+| 16K | 659.9 / 63.3 | **1441.2** / **46.8** |
+
+Under `gen` conditions the hybrid super-batches too (`super 16384, S=4`, `restored 999 experts (1 reused
+untouched, zero copy), 2 ms`) and 16K prefill goes 660 → 1441 tok/s (**+118 %**), while decode at ≥4K depth
+falls 63.3 → 46.8 (**−26 %**). `NCX_PP_FRAC=0.95` changed nothing on either axis. Mechanism of the decode loss is
+**not established**: the borrow/restore cycle costs 1–2 ms and the peer's 4679 experts are untouched, so the
+suspicion is what the super-batch/staging holds onto through the decode phase, not peer data movement.
+
+**Verdict.** The gate lift is real and safe to carry (default path logically identical; parity smoke
+`results/b5par/summary.json`: `refb1` 587.5/1533.8, decode 67.43 vs `ppp` 588.7/1533.9, 67.42, identical
+greedy `810932278fcd…` and golden md5s), and it is now **upstream's call**: posted with both tables and the
+corrected framing. For us it stays **off by default**: answer-length-heavy traffic prefers stock peer-pool
+(63.3 vs 46.8 tok/s at 16K depth), so the hybrid is a long-context-ingestion mode, not a strict improvement.
+
+**Still open:** re-run the bench A/B with the fixed invocation, 2 rounds × 2 sizes (~4–6 min downtime) to confirm
+the hybrid decode figure in bench mode; establish the decode-loss mechanism (hot-set occupancy vs restored slots);
+`NCX_PEER_STRICT=1` in our drivers so a refused peer plan fails loudly instead of silently running single-card.
