@@ -1,0 +1,43 @@
+From: pi-webapp <pi-webapp@emath.top>
+Subject: [Batch 5] ncx/pp: allow staged prefill while peer residency is live (NCX_PP_PEER_ALLOW)
+
+Hybrid placement experiment (docs/PLAN_PEER_STAGED_PREFILL.md): on 2xV100 we can either stage the
+super-batch (prefill 926.8 -> 1523.9 tok/s @ 16384) or keep experts resident on the peer card
+(decode @ 16K depth 43.2 -> 62.5 tok/s), never both, because `pp_begin` refuses staging whenever a
+`peer` exists.
+
+The refusal looks conservative rather than structural: peer-owned groups are already removed from
+the local pool order (`ncx_main.cu:2571`) and skipped in dispatch (`:4066`), and `pp_begin` borrows
+only *local* hot-slot VRAM, handing it back in `pp_end` (`:3440-3501`, zero-copy for untouched slots).
+So the slots staging may evict are already peer-disjoint.
+
+Opt-in only: with NCX_PP_PEER_ALLOW unset the condition evaluates identically to upstream and no
+behaviour changes. When it is set, pp_begin logs once per prefill so traces cannot be misread as a
+peer-less run.
+
+---
+
+ engine/src/nemochonk/ncx/ncx_main.cu | 6 ++++++
+ 1 file changed, 6 insertions(+)
+
+--- a/engine/src/nemochonk/ncx/ncx_main.cu
++++ b/engine/src/nemochonk/ncx/ncx_main.cu
+@@ -3233,6 +3233,11 @@ int Engine::pp_begin(int n_tokens, int tmax) {
+     }
+     if (std::getenv("NCX_PP_CHUNK") && pp_max <= 0) return tmax;
+     if (!std::getenv("NCX_PP_CHUNK") && (double)arch.vram_bytes < 7.5 * 1073741824.0) return tmax;
+-    if (tmax <= 8 || !pp_cls_ok("NCX_PP_CHUNK") || tier.full || peer || !taps_dir.empty() || sub_cb || tier.nhot_active < 8) return tmax;
++    // Batch 5 (hybrid placement): peer residency and staged prefill can coexist. Peer-owned groups are erased from
++    // the local pool order (see ncx_main.cu:2571) and skipped in expert dispatch (:4066), so the hot slots this
++    // function borrows - and later restores in pp_end - are always GPU0-local and never a peer's resident set.
++    // Opt-in: with NCX_PP_PEER_ALLOW unset the condition is identical to upstream (staging stays off under a peer).
++    const bool pp_peer_allow = std::getenv("NCX_PP_PEER_ALLOW") != nullptr;
++    if (tmax <= 8 || !pp_cls_ok("NCX_PP_CHUNK") || tier.full || (peer && !pp_peer_allow) || !taps_dir.empty() || sub_cb || tier.nhot_active < 8) return tmax;
+     if (n_tokens <= tmax && pp_max <= tmax) return tmax;
+     if (n_tokens < 2048 && n_tokens <= tmax) return tmax;
+@@ -3434,3 +3439,5 @@ int Engine::pp_begin(int n_tokens, int tmax) {
+     std::fprintf(stderr, "[pp-pool] + %d staging slots (%.2f GiB), scratch region now %d slots (%d/half)\n",
+                  std::max(0, stage_n), (double)extra / 1073741824.0, tier.nscratch, pf_half);
++    if (peer) std::fprintf(stderr, "[pp-pool] NOTE staging active WITH PEER RESIDENCY (NCX_PP_PEER_ALLOW): GPU0 local pool %d hot + %d scratch; peer groups are not borrowable\n",
++                          tier.nhot_active, tier.nscratch);
+     return T;
