@@ -1488,3 +1488,64 @@ generalises the box script that produced these numbers, which sits at `~/v100/ba
 `BENCH_GEN` guidance added to `v100/baseline/docker/run_container.sh`'s bench section, logs
 `~/v100/logs/fb-{suite,decode,decode2}.log`, results
 `~/strata-baseline/results/docker-{fb_b1,fb_v44,fb_v44a,fb2_b1,fb2_b0,fb2_b1r,fb2_v44}/`.
+
+### 9.19 Why Batch 1's prefill and `--peer-pool`'s decode cannot be had in one process (code, plus the arithmetic that kills the config-only route)
+
+The question: can the +96 % staged prefill (§9.6) and the +39–51 % `--peer-pool` decode (§9.9) coexist? Answered
+from the `docker-b1` worktree source (`~/strata-baseline/worktrees/docker-b1/engine/src/nemochonk/ncx/`) instead
+of by burning GPU time.
+
+**1. It is a hard gate, not a budget interaction.** `ncx_main.cu:3236`, in `Engine::pp_begin` — the function that
+implements the borrowed-chunk super-batch (§9.4/§9.6's mechanism):
+
+```cpp
+if (tmax <= 8 || !pp_cls_ok("NCX_PP_CHUNK") || tier.full || peer || !taps_dir.empty() || sub_cb || tier.nhot_active < 8) return tmax;
+```
+
+`return tmax` = "no borrowed chunk, no super-batch", which is exactly why §9.9 saw **no `[pp-pool]` lines and no
+`S=4` in peer-pool mode**. `peer` is `std::unique_ptr<ncx::PeerExperts> peer` (`:725`), built by
+`Engine::setup_experts_peer()` (`ncx_peer_engine.inc:5`, `peer.reset(new ncx::PeerExperts())` at `:16`).
+The reason it was gated rather than tuned is slot ownership: with a peer live, the hot-slot order is filtered so
+peer-owned groups never enter the pool (`:2570–2571`, `order.erase(... peer_own1[g] != 0 ...)`; sizing at
+`:2630–2631`), while staging's eviction loop assumes it owns `tier.slot_off[0] … tier.slot_off[nhot_active-1]`.
+Getting both would mean making staging eviction peer-aware — a real patch, and arguably an upstream one.
+
+**2. A correction to how we have been describing our own runs: `--peer-device` on this pack silently runs one
+card.** `ncx_peer_engine.inc:13–31` `one_card()` prints `"[ncx] peer: %s; running the experts on GPU0 alone (as
+without --peer-device). NCX_PEER_STRICT=1 exits instead"`, then `peer.reset(); peer_dev = -1; peer_pool = false;`
+and re-runs `setup_experts()`. Our logs hit that path:
+`[ncx] peer: peer plan: the two cards cannot hold all experts (experts 42.21 GiB, room 9.38 GiB on GPU0 + 14.56
+GiB on GPU1)`. Because `peer` is then null, staging runs — so **"mode A" in §9.9/§9.10 and the §9.16/§9.18
+accepted numbers are single-V100 + staging numbers** (consistent with `GPU used 15.47 GiB of 15.77 GiB`).
+`--peer-pool` is the only mode where the second card serves experts. If we ever want the peer split to be
+enforced rather than silently dropped, that is what `NCX_PEER_STRICT=1` is for — worth putting in our drivers.
+
+**3. Route 3 ("grow residency without peer-pool") is arithmetically dead on one V100** — measured from the §9.9
+mode-A plan lines (`~/strata-baseline/logs/decode-curve-20261226-135002-strata-exp_b1_.txt`), no GPU used:
+
+```
+[ncx] experts: POOL 2923 exact-size hot slots + 128 scratch x 3.19 MiB (9.50 GiB VRAM, elastic VMM),
+        pinned RAM 42.21 GiB, pageable RAM 0.00 GiB, seeded 2923 hot experts in 33.1s
+[ncx] READY: trunk 4.33 GiB + experts 9.50 GiB (pool) + state 0.03 GiB;
+        GPU used 15.47 GiB of 15.77 GiB (plan 15.39 GiB, delta 85 MiB); load 37.1s
+```
+
+- VRAM is already fully committed (plan 15.39 of 15.77 GiB, **~0.3 GiB free**) → at 3.19 MiB/slot that is ~90 more
+  hot slots out of ~8192, i.e. ~1 % more residency. It cannot close a 43.2 → 62.5 tok/s gap.
+- The host tier is already maxed the useful way: **all 42.21 GiB of cold experts are pinned, pageable 0.00 GiB**,
+  so `--ram-gib` has nothing to convert.
+- KV is not the consumer at these ctx values (`[kv] pos 16384: mapped 0.156 GiB`), and the only other large
+  resident block is the 4.33 GiB trunk — shrinking that changes the compute path (and numerics) far more than it
+  would add residency.
+- Config surface checked and rejected: `--vram-reserve-mib` only caps `base_reserve_gib` **when `--vram-gib` is
+  also given** (`ncx_main.cu:2153–2155`), and on Linux the Windows/WDDM floor (`:2160+`) does not apply; the
+  `NCX_*` env surface for this area is `NCX_PP_CHUNK/NCX_PP_STAGE/NCX_PP_FRAC/NCX_POOL_HEAT/NCX_POOL_OVERLAP/
+  NCX_POOL_FUSE/NCX_MTP_HOT_EXPERTS/NCX_ELASTIC_KV/NCX_KV_FILL/NCX_KV_TYPE/NCX_PEER_POOL/NCX_PEER_STRICT` —
+  none of them grow the hot pool past what VRAM allows.
+
+**Consequence for the config decision.** The two wins are "one card, staged prefill" vs "two cards, resident
+decode", and the engine will not do both in one process. So the choices are (1) two containers with per-request
+placement per §9.10's line, or (2) a patch lifting `|| peer` after teaching staging about peer-owned slots — which
+should be pitched upstream with this evidence first. One operational note either way: our drivers should pass
+`NCX_PEER_STRICT=1` when we intend a real peer split, otherwise a refused plan is indistinguishable from a
+single-card run.
