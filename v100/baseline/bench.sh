@@ -104,7 +104,12 @@ BASE_FLAGS="--model $PACK --ctx $CTX"
 RES="$ROOT/results/$LABEL"
 rm -rf "$RES"; mkdir -p "$RES"
 
-DOCKER_EXTRA_DEFAULT="-v /models:/data -v $ROOT:$ROOT --ulimit memlock=-1:-1 --shm-size=2g --gpus all"
+# `--ipc host` is not decoration: docker/run_container.sh (which produced every accepted number in the report)
+# passes it, and `ncx` sets up its NVLink/P2P peer handles through shared memory. Without it a `--peer-device`
+# arm silently degrades (`[ncx] peer: ... running the experts on GPU0 alone (as without --peer-device)`) and the
+# patched arms then plan a different pp-pool budget, so bench.sh numbers do not line up with run_container's.
+# Keep the two harnesses' container flags identical or cross-harness comparisons are meaningless.
+DOCKER_EXTRA_DEFAULT="-v /models:/data -v $ROOT:$ROOT --ulimit memlock=-1:-1 --shm-size=2g --ipc host --gpus all"
 DOCKER_EXTRA="${DOCKER_EXTRA:-$DOCKER_EXTRA_DEFAULT}"
 read -r -a DOCKER_EXTRA_ARR <<<"$DOCKER_EXTRA"
 if [ -n "${DOCKER_IMAGE:-}" ]; then

@@ -1276,6 +1276,11 @@ the peer leg is exposed — i.e. smaller stage (so the pool drains before comput
 cannot overlap. `NCX_PP_STAGE` sweep with `NCX_PEER_SUM=1` at 16/32 would answer it in one `bench.sh` run; given
 stage 64 is what our §9.4/§9.5 policy settled on, the expected value is low.
 
+**Caveat added later (§9.17):** this arm pair ran through `bench.sh` docker arms, which were missing `--ipc host`,
+so both arms ran with a degraded peer setup and their *absolute* prefill figures (535 / 530 tok/s) must not be
+reused. The conclusion survives — it compared two arms in the identical degraded configuration and found no
+difference — but any follow-up on `NCX_PEER_SUM` needs the `run_container.sh` harness.
+
 Artifacts: `~/strata-baseline/results/b3sum/{summary.json,<arm>/r1..3/}`, build log
 `~/strata-baseline/logs/docker-b3sum.log` (image `strata-exp:b3sum` + `strata-exp:b3sum-b931c3063`,
 `BUILD.json` → `patches=batch0+batch1+0001-Batch-3-PR-11172-…`, `arch=70`), A/B log
@@ -1358,3 +1363,81 @@ model family (#11004), and 1 measured CPU-only win that our config cannot use (#
 new image. Artifacts: `v100/patches/pr11236-dotavx2-only.patch`, `v100/baseline/dot_avx2_ab.{cpp,sh}`, box logs
 `~/v100/logs/dotab{,2,3}.log`, raw `~/dotab/{old.txt,new.txt,ulp.txt}`, fork commits `147918f 88a2a46 a8242aa b02417e
 ad5dfe5 72d30a2 b6d8be6 4eabc9f`.
+
+### 9.16 Would moving `BASE` from v0.2.41 to v0.2.44 pay? No — measured, and the loss is our own kernels
+
+We re-exported the series against the **v0.2.44 tag** and built two arms on the box (`strata-exp:v44`,
+`strata-exp:v44a`, both reporting `0.1.96`, `BASE` still `b931c3063`):
+
+- **Applyability of the 14-commit series at v0.2.44**: **7 land, 2 are already upstream, 5 conflict.**
+  - already upstream (leave the series): `0006` #11187, `0007` #10547;
+  - conflict, need hand-resolution: `0009` #10550, `0010` #10579, `0011` #10671, `0013` #11307, `0014` #11308;
+  - land as-is: `0001` #9916, `0002` #10842, `0003` #10779, `0004` #10969, `0005` #11246, `0008` #10840,
+    `0012` **#11306** — i.e. `v44a` = stock v0.2.44 + those 7.
+  - `#11307`'s grouped-GDP Volta kernels are not upstream at all (0/12 key signature lines found in the v0.2.44
+    tree), and the maintainers' last activity on that PR was 2026-12-21 asking for the Volta variant; `#10671`'s
+    106-line staging rewrite collides with a 2319-line `peer_pool` rewrite of `prefill/kernels.cu`.
+- `v44` was built as a control with **zero** of our patches, so any difference between the two arms is our code.
+
+**Measured through the accepted harness** (`fb_suite.sh`, i.e. `first_bench.sh --mode bench` →
+`run_container.sh`, `BENCH_IDS=4096,16384`, default ctx, no `--peer-pool`, one round, results
+`~/strata-baseline/results/docker-fb_*`, log `~/v100/logs/fb-suite.log`):
+
+| arm | prefill 4096 | prefill 16384 | decode | hit | pp-pool trace |
+|---|---:|---:|---:|---:|---|
+| `fb_b1` — `strata-exp:b1` (v0.2.41 + all 14) + `NCX_PP_STAGE=64` | 583.7 | **1530.6** | 57.26 | 0.7531 | `super 16384, S=4` |
+| `fb_v44` — stock v0.2.44 | 547.0 | **926.9** | **61.18** | 0.7645 | `super 16384, S=4` |
+| `fb_v44a` — v0.2.44 + the 7 that land | 565.4 | **1143.9** | 61.00 | 0.7645 | `super 16384, S=4` |
+
+- `fb_b1` reproduces the §9.6 accepted number within **0.4 %** (1530.6 vs 1523.9) — the harness and the pin are both sound.
+- **Stock v0.2.44 lands on the unpatched-kernel figure** (926.9 vs §9.6's `b0 + pin` 926.8), exactly as it should
+  when none of our Volta kernels are present.
+- **`#11306` alone buys +23.4 % at 16K** (926.9 → 1143.9) and costs nothing in numerics: the two arms'
+  `golden.md5` files are byte-identical (0 differing lines) and greedy token streams match.
+- **Even with everything that lands, v0.2.44 is −25.3 % on long-prompt prefill** vs our pinned+patched config
+  (1143.9 vs 1530.6), and **−39.4 %** without `#11306`. The missing ~33 % is `#11307` + `#11308`, i.e. exactly the
+  two PRs whose conflicts are hardest to fix.
+- Decode and hit-rate move the other way (+6.8 % tok/s, +1.1 pt hit on stock) but single-round, and §9.6 measured
+  b1's decode as flat vs b0 (60.19 vs 60.22), so we treat this as an open item, not a win.
+
+**Parity against `BASE`** (from the earlier `bench.sh` run of the same images, `results/v44pc1`): greedy token
+streams identical across all three arms; **v0.2.44 changes all 4 golden artifacts** vs our b1 image — and a
+same-image re-run was byte-identical to b1, so golden is deterministic here and the change is upstream, not noise.
+Top-1 greedy output on our corpus did not move, so this is numeric drift to inspect, not obviously a regression.
+
+**Decision: keep `BASE` at v0.2.41.** Moving to v0.2.44 would require hand-resolving 5 patches (two of them,
+`#11307`/`#11308`, carrying ~33 % of our prefill) and would still land 25 % behind the current config, while
+changing golden artifacts. The valuable output of this run is instead: `#11306` is confirmed worth +23 % on a
+*fresh* base, which makes it the first thing to re-port if the pin ever has to move. Recorded in
+`TESTED-RELEASES.md`.
+
+### 9.17 Harness bug found on the way (`bench.sh` was missing `--ipc host`), and one earlier claim retracted
+
+While chasing why `ref_b1` measured 627 tok/s instead of 1530, the cause turned out to be our own kit:
+
+- `v100/baseline/bench.sh:107` built docker arms without `--ipc host`, while
+  `v100/baseline/docker/run_container.sh:288/310/336` (which produced every accepted number in this report) always
+  passed it.
+- Without it, the engine's NVLink/P2P peer setup silently degrades inside the container:
+  `[ncx] peer: the experts do not fit the two cards; running the experts on GPU0 alone (as without --peer-device)`
+  — no error, no non-zero exit.
+- Only the **patched** arms then diverge: they plan `+ 256 staging slots (0.80 GiB), scratch region now 384 slots
+  (192/half)` and run `super 4096, S=1` (627.6 tok/s at 16K), while stock arms still reached `super 16384, S=4`
+  (928 tok/s). With `--ipc host` restored (fixed in `bench.sh`; also required in any hand-written `DOCKER_EXTRA`),
+  the same b1 image gives `super 16384, S=4` → 1530.6.
+
+Consequences, stated plainly:
+- **Retracted**: the candidate upstream note about "#10671's staging auto-grow starving the super-batch on a
+  single card with the default 1024-token decode plan" — that effect was produced by the missing `--ipc host`, not
+  by the engine. Nothing was posted, and nothing should be.
+- Any number previously taken from `bench.sh` docker arms on this box is suspect for **patched** images and should
+  be re-measured through `first_bench.sh`/`run_container.sh` before being quoted. (`results/v44/`,
+  `results/v44pc1/`, `results/v44c16/`, and the §9.14 `b3sum` prefill deltas fall in this class — the §9.14
+  *conclusion* was that `NCX_PEER_SUM=1` changed nothing, which two identical-configuration arms support either
+  way, but its absolute prefill numbers should not be reused.)
+- Cross-harness comparisons need identical container flags; `bench.sh` and `run_container.sh` now match on
+  `--ipc host`, and `bench.sh` carries a comment saying why.
+
+Artifacts: box branch work for the v0.2.44 series lives on the box clone (`~/Strata-NVlink`, branch with the 7
+re-exported patches + BUILD_NOTES); images `strata-exp:v44`, `strata-exp:v44a`; harness fix in
+`v100/baseline/bench.sh`; measurement driver `v100/baseline/fb_suite.sh`.

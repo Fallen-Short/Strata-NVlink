@@ -29,7 +29,7 @@ UD-IQ2_XS, stock engine).
 | **v0.2.41** | `b931c3063` | 2026-12-23 | **PASS 14/14** | **PASS** | **PASS** `f3fd7874c1d239839198ae9e3d1867be` | **PASS** | **this is `BASE`.** Images `strata-exp:b0`, `strata-exp:b1` exist; numbers in [docs/REPORT.md §9](docs/REPORT.md) and [docs/CHECKPOINT-BATCH01.md](docs/CHECKPOINT-BATCH01.md) |
 | v0.2.42 | `99af04870` | 2026-12-24 | **FAIL at 0006 / #11187** | not built | not run | not run | patches 0001–0005 land |
 | v0.2.43 | `69d57404c` | 2026-12-25 | **FAIL at 0006 / #11187** | not built | not run | not run | patches 0001–0005 land |
-| v0.2.44 (latest) | `4e98756a5` | 2026-12-25 | **FAIL at 0006 / #11187** | not built | not run | not run | patches 0001–0005 land |
+| v0.2.44 (latest) | `4e98756a5` | 2026-12-25 | original series **FAIL at 0006 / #11187**; re-exported series **7 land / 2 already upstream / 5 conflict** | **PASS** `strata-exp:v44`, `strata-exp:v44a` (both `0.1.96`) | **PARTIAL** greedy identical; **golden differs in all 4 files** | **PASS** — 16384 tok/s: 926.9 stock, 1143.9 with the 7, vs **1530.6** on `BASE` | **tested, not adopted** — see [docs/REPORT.md §9.16](docs/REPORT.md). Keeping `BASE` at v0.2.41: moving would need 5 patches hand-resolved (`#10550 #10579 #10671 #11307 #11308`) and still lands **−25 %** on long-prompt prefill, with golden artifacts changed |
 | `origin/main` tip | `464a7bde8` | 2026-12-27 | **FAIL at 0006 / #11187** | not built | not run | not run | 3 commits past the v0.2.44 tag; 138 commits past our pin |
 
 Every non-`BASE` verdict shares one failing hunk:
@@ -49,8 +49,10 @@ So, plainly:
   if you reproduce them.
 - **The kit as exported does not work on v0.2.42 or later.** One PR needs re-exporting; the other ten are
   demonstrably still fine. Nothing here says the *code* broke — it says the *context* moved.
-- **No release newer than v0.2.41 has ever been built, parity-checked, or benched on this box.** Do not quote
-  this repo as evidence that our patches help (or hurt) on those releases.
+- **v0.2.44 has now been built, parity-checked and benched on this box** (§9.16) — and it is the only release
+  newer than `BASE` that has. v0.2.42 / v0.2.43 have not, and the v0.2.44 result does not transfer: they fail on
+  the same `#11187` hunk, but the perf gap we measured comes from the `peer_pool` churn in `prefill/kernels.cu`,
+  whose state differs per release. Do not quote this repo as evidence about those two releases.
 
 ## To re-prove a release
 
@@ -66,6 +68,9 @@ Log the run in [`v100/series/DRIFT-LOG.md`](v100/series/DRIFT-LOG.md).
 
 | release | why it matters | what is blocking |
 |---|---|---|
-| v0.2.44 | latest; also where upstream's `run_moe_pool` churn lands | needs #11187 re-export + one `docker_build.sh --smoke` run (~6 min on the box, GPU must be free of the serving container) |
-| v0.2.42 / v0.2.43 | cheap once v0.2.44 is green — same failing hunk | same re-export, ~6 min each |
+| v0.2.42 / v0.2.43 | cheap once v0.2.44 is green — same failing hunk | one `docker_build.sh --smoke` run each (~6 min, GPU must be free of the serving container) |
 | any release where a depended-on PR merges | then the PR's patch leaves the series entirely | watch via `upstream/STATUS.md`; all five are still OPEN |
+
+If a pin move is ever forced (an upstream fix we need, or a pack format change), §9.16 sets the order of work:
+`#11306` first (lands as-is, worth +23 % at 16K on the fresh base), then `#11307`/`#11308` (another ~33 %, the two
+hardest conflicts), and re-derive golden baselines rather than assuming the old ones hold.
