@@ -1864,11 +1864,14 @@ ncx_arch.hpp:273   case ArchClass::VOLTA: ... k.trunk_dp = true;  // "dp4a singl
 NemoChonk-Nano-95B-A7B is hidden **D = 3072** with vocabulary **262,144**, so the LM head is `[262144, 3072]`:
 `w.N = 262144 ≥ 65536` passes, but `w.K = 3072` is in the `gemv_dm_supported` list and the VOLTA arch table turns
 `trunk_dp` on, so the single-token LM-head pass returns at line 1329 into `launch_gemv_dm_f32` one line *before*
-the head_split test. `dp4a_ready` cannot intercept it either (`ncx_main.cu:696` requires `M >= 32`). Worse for the
-branch's premise: the fused kernel it exists to avoid is also off on Volta — `fuse_decode_ok` at
-`ncx_main.cu:1240` is `T == 1 && use_fuse2 && !sub_cb && !peer && !acfg.trunk_dp`. So on this box the LM head runs
-the dp4a trunk GEMV regardless of `NCX_HEAD_SPLIT`, which is exactly why two rounds produced byte-identical
-greedy text and a 0.05 % decode difference (our single-round noise band from §9.22 is 2-4 %).
+the head_split test. `dp4a_ready` cannot intercept it either (`ncx_main.cu:696` requires `M >= 32`). The fused kernel the branch
+exists to replace — `launch_gemv_q8f_f32` at `ncx_main.cu:1336`, enabled unless `NCX_NO_FUSED` is set
+(`use_fused`, `ncx_main.cu:693`) — is dead for the same single reason, that `w.K = 3072` answers the
+`gemv_dm_supported` question first. So on this box the LM head runs the dp4a trunk GEMV (`launch_gemv_dm_f32`)
+regardless of `NCX_HEAD_SPLIT`, which is exactly why two rounds produced byte-identical greedy text and a
+0.05 % decode difference (our single-round noise band from §9.22 is 2-4 %). The `bf16`-output siblings have the
+same shape (`ncx_main.cu:1173` and `:1213` both return into `launch_gemv_dm_bf16` before their fused checks at
+`:1174`/`:1214`), so this is not specific to the FP32 head.
 
 Verdict: **not adopted, and not worth a kbench follow-up** — a knob behind an unconditional early-return cannot be
 measured. Worth an upstream note (I have not posted anything): on every arch that sets `trunk_dp` (VOLTA at
