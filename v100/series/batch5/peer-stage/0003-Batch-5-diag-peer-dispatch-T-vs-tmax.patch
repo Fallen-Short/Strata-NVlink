@@ -1,0 +1,47 @@
+Batch 5 diagnostic: log T vs tmax_ and the copy sizes in PeerExperts::dispatch
+================================================================================
+
+NOT FOR UPSTREAM - a measurement probe, kept here so the result is auditable.
+
+Context. The hybrid arm (`NCX_PP_PEER_ALLOW=1`, `strata-exp:ppp2`) aborted our `golden` step with
+`cudaMemcpyPeerAsync(...) invalid argument` at `ncx_peer.cu:556` (see docs/REPORT.md §9.20). The leading
+hypothesis is a buffer contract: `ncx_peer.cu:326` sizes the peer dispatch buffers from `tmax`
+(`sz_ids_ = (size_t)tmax * 10 * 4`), while `PeerExperts::dispatch()` derives the actual copy sizes from
+`T` (`nid = (size_t)T * 10 * 4` at `:537`). `pp_begin` deliberately returns `super_T` (= 16384, S=4 x 4096)
+as the prefill chunk size, which is the one shape that can drive `T` past `tmax`.
+
+Counter-evidence worth capturing up front: `ncx_peer.hpp:77` `static constexpr int kDirectMaxT = 8;`, so
+the direct/mailbox path only covers `T <= 8` and *all* prefill already uses the P2P memcpy path - stock
+peer-pool survives 4096-token prefill chunks, so either `Tmax >= 4096` at plan time, or callers split `T`.
+This probe answers which, by printing the actual `T`, `tmax_`, the branch taken, and all three
+size/limit pairs, capped at 4 "ok" and 6 "OVERFLOW" lines per process so it cannot flood a run.
+
+Applied on top of 0001 (the gate lift) to build `strata-exp:ppp3`; `git apply --check` rc=0 against the
+docker-ppp2 worktree (batch 0/1 + 0001 applied state). Not combined with 0002 (the pp_begin refusal-reason
+probe) in that build, because 0001 rewrites the same gate region 0002 patches and `git apply -3` failed:
+`docker_build.sh: git apply -3 failed for .../0002-Batch-5-pp-pool-refusal-reasons.patch`.
+
+Read-out:
+  `[ncx-peer-diag] OVERFLOW T=... tmax=... direct=0 nid=.../sz_ids=...` -> contract violation confirmed,
+      fix is sizing peer buffers from max(tmax, super_T) or capping the super-batch under a peer.
+  only `ok` lines and still a crash at :556 -> hypothesis dead; next probe logs d_ids0/d_ids1_/streams,
+      with VMM remap from the staging-slot growth (`+ 64 staging slots`) as the leading alternative.
+
+--- a/engine/src/nemochonk/ncx/ncx_peer.cu
++++ b/engine/src/nemochonk/ncx/ncx_peer.cu
+@@ -536,3 +536,15 @@ void PeerExperts::dispatch(int slot, int T, const int32_t* d_ids0, const __nv_bfloat16* d_lat0, float clamp, cudaStream_t st0) {
+ void PeerExperts::dispatch(int slot, int T, const int32_t* d_ids0, const __nv_bfloat16* d_lat0, float clamp, cudaStream_t st0) {
+     const size_t nid = (size_t)T * 10 * 4, nlat = (size_t)T * 768 * 2, ny = (size_t)T * 10 * 768 * 4;
++    // Batch 5 diagnostic (NOT for upstream): the peer buffers are sized from tmax_ (:326), while the
++    // copy sizes here derive from T. Log the first few calls and any mismatch so a super-batched staged
++    // prefill (pp_begin returning super_T > Tmax) can be checked against the copy that dies at :556.
++    {
++        static int n_ok = 0, n_ovf = 0;
++        const bool ovf = (nid > sz_ids_) || (nlat > sz_lat_) || (ny > sz_y_);
++        if (ovf ? n_ovf < 6 : n_ok < 4) {
++            if (ovf) ++n_ovf; else ++n_ok;
++            std::fprintf(stderr, "[ncx-peer-diag] %s T=%d tmax=%d direct=%d nid=%zu/sz_ids=%zu nlat=%zu/sz_lat=%zu ny=%zu/sz_y=%zu\n",
++                         ovf ? "OVERFLOW" : "ok", T, tmax_, (int)use_direct(T), nid, sz_ids_, nlat, sz_lat_, ny, sz_y_);
++        }
++    }
+     if (use_direct(T)) {

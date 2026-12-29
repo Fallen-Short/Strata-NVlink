@@ -1668,3 +1668,16 @@ on the box for the follow-up.
 confirm or kill the buffer-contract hypothesis; establish the deep-decode mechanism (hot-set occupancy vs
 restored slots); whether the golden-path crash reproduces in `bench` under a different `tmax`/`--ids`; and
 `NCX_PEER_STRICT=1` in our drivers so a refused peer plan fails loudly instead of silently running single-card.
+
+**Probe in flight (2026-12-29).** `v100/series/batch5/peer-stage/0003-Batch-5-diag-peer-dispatch-T-vs-tmax.patch`
+(diagnostic, not for upstream) prints `T`, `tmax_`, the branch taken and all three size/limit pairs, capped at 4
+`ok` + 6 `OVERFLOW` lines per process. It builds as `strata-exp:ppp3` = batch 0/1 + `0001` + `0003`, and the
+repro is `~/v100/baseline/arms.b5diag.tsv` (arm `hybrid_diag`) run with `--sizes 16384 --ctx 32768 --rounds 1
+--gen 16` so the round-1 `golden` step — the path that crashed — is exercised fast. Read-out: an `OVERFLOW` line
+confirms the contract violation (fix = size peer buffers from `max(tmax, super_T)`, or cap the super-batch under
+a peer); only `ok` lines plus the same `:556` crash kills it, and the next probe logs `d_ids0`/`d_ids1_`/streams
+with VMM remap from staging-slot growth (`+ 64 staging slots`) as the leading alternative. One packaging
+constraint found on the way: `0001` and `0002` (the `pp_begin` refusal-reason probe) **cannot coexist** as they
+patch the same gate region — `docker_build.sh: git apply -3 failed for …0002-Batch-5-pp-pool-refusal-reasons.patch`
+— so `ppp3` carries `0001` + `0003` only. (Correction: my first `ppp3` attempt, which passed all three patches,
+did fail at that step; I had mis-read the log as benign.)
