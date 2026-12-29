@@ -132,12 +132,22 @@ fi
 mapfile -t ARM_ROWS < <(grep -vE '^\s*(#|$)' "$ARMS")
 NAMES=(); BINS=(); AFLAGS=(); AENVS=()
 for row in "${ARM_ROWS[@]}"; do
-  IFS=$'\t' read -r n b f e <<<"$row"
+  # Do NOT `IFS=$'\t' read -r n b f e <<<"$row"` bare: bash's read COLLAPSES an empty column, so a row written
+  # name<TAB>image<TAB><TAB>K=V lands the env string in the FLAGS column, where ncx ignores it as an unknown
+  # argument. Every "env sweep" arm then silently runs the default config - caught 2026-12-29 in results/pheat,
+  # where five arms meant to differ by NCX_PP_STAGE / NCX_POOL_HEAT all logged the same 256-slot auto-grow
+  # (`+ 256 staging slots (0.80 GiB), scratch region now 384 slots (192/half)`) and identical uploads.
+  # Padding empties to '-' before splitting keeps columns aligned; '-' is also accepted as a literal "no value".
+  IFS=$'\t' read -r n b f e <<<"$(awk -F'\t' -v OFS='\t' '{for(i=1;i<=4;i++) if($i=="") $i="-"; print $1,$2,$3,$4}' <<<"$row")"
+  [ "$f" = "-" ] && f=""
+  [ "$e" = "-" ] && e=""
   # A space-separated table silently collapses into the name column, leaving the binary/image tag empty
   # and handing docker a prefix with no tag ("invalid reference format") that would otherwise only show
   # up as empty artifacts plus a "clean" gate.
   [ -n "$b" ] || die "arm row '$row' has no binary/image-tag column. The arm table is TAB-separated: name<TAB>binary-or-tag<TAB>extra flags<TAB>extra env (see arms.example.tsv)"
-  NAMES+=("$n"); BINS+=("$b"); AFLAGS+=("${f:-}"); AENVS+=("${e:-}")
+  # KEY=VALUE sitting in the flags column IS the collapse symptom - refuse instead of measuring one config twice.
+  case " $f " in *'='*) die "arm row '$row': the FLAGS column holds KEY=VALUE ('$f'). env belongs in column 4 (name<TAB>image<TAB>flags<TAB>env); write '-' for a column you leave empty.";; esac
+  NAMES+=("$n"); BINS+=("$b"); AFLAGS+=("$f"); AENVS+=("$e")
 done
 [ "${#NAMES[@]}" -ge 1 ] || die "arm table $ARMS has no rows"
 
@@ -219,6 +229,20 @@ for ((r = 1; r <= ROUNDS; r++)); do
       ENVSET=()
     else
       BINCMD=("$NCX_BIN")
+    fi
+
+    # Confirm the per-arm env really reached the process: a dropped NCX_* variable is otherwise
+    # indistinguishable from "the knob does nothing", and the arms table has already lost its whole env column
+    # once (see the parser note above). Costs ~1 s per arm - the image is asked to print its own environment.
+    if [ "${#env_set[@]}" -gt 0 ]; then
+      if [ -n "${DOCKER_IMAGE:-}" ]; then
+        docker run --rm "${DOCKER_EXTRA_ARR[@]}" "${EARGS[@]+"${EARGS[@]}"}" --entrypoint /usr/bin/env "$NCX_BIN" 2>/dev/null | grep -E '^(NCX_|STRATA_)' | sort > "$d/env-arm.txt" || true
+      else
+        env "${env_set[@]}" env 2>/dev/null | grep -E '^(NCX_|STRATA_)' | sort > "$d/env-arm.txt" || true
+      fi
+      for kv in "${env_set[@]}"; do
+        grep -q "^${kv%%=*}=" "$d/env-arm.txt" || echo "  !! ARM-ENV MISSING: $kv never reached the container/binary (see $d/env-arm.txt)"
+      done
     fi
 
     run "$d" bench env ${ENVSET[@]+"${ENVSET[@]}"} "${BINCMD[@]}" bench $BASE_FLAGS $ARM_EXTRA \
