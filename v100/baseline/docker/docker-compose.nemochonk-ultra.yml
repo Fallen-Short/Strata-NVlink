@@ -1,0 +1,115 @@
+# docker-compose.nemochonk-ultra.yml — serve NemoChonk Nano-95B-A7B **Ultra** on our own ncx build.
+#
+# Single V100 (the measured "single card + staging" shape: prefill 585.7 / 1533.7 tok/s, decode 67.36,
+# hit 0.8014 — REPORT.md §9.18, §9.22), 256K context, DMTP5 drafter active, cold expert tier + parked
+# conversations in host RAM.
+#
+#   docker compose -f ~/Strata/docker-compose.nemochonk-ultra.yml up -d          # start
+#   docker compose -f ~/Strata/docker-compose.nemochonk-ultra.yml logs -f ncx    # engine stderr
+#   docker attach --sig-proxy=false strata-ncx-ultra                             # talk to the line protocol
+#   docker compose -f ~/Strata/docker-compose.nemochonk-ultra.yml down
+#
+# ── BEFORE STARTING ────────────────────────────────────────────────────────────────────────────────
+# 1. Stop whatever holds the cards today. The production `strata` container (Qwen3.8-Flash-Next,
+#    engine 0.1.84, peer EP + Q6_K head split) keeps both V100s at ~15.6/16.4 GiB mapped and the host at
+#    ~7 GiB free; this service needs the card it is given plus pinned host RAM.
+# 2. This engine speaks the Strata **serve line protocol on stdin/stdout — it has no HTTP server**
+#    (it prints `INFO engine=ncx-serve-0 ...` then `READY <ctx> stop`, see ncx_serve.inc:435-444).
+#    `docker compose up` therefore does not give an :8080 endpoint. To expose OpenAI-compatible HTTP,
+#    point the Strata server's engine at this binary (`/opt/strata-exp/ncx`) instead of the stock
+#    component — that path is a config-level engine reference (terminal/serve/server_parts/engines.py:748
+#    `engine_binary()`, which expands a plain path or `component:` reference). Tracked as the next step.
+#
+# ── WHAT "64K resident VRAM, remainder in RAM" MEANS FOR ncx ───────────────────────────────────────
+# ncx keeps the KV of the *live* conversation in VRAM only; there is no KV page-out to host RAM on CUDA
+# (the host tier it does have is for expert weights, `--ram-gib`). What makes 256K affordable is that the
+# KV is an **elastic arena**: virtual address space is reserved for the whole context and 2 MiB granules
+# are mapped only as the context grows, unmapped on reset() (ncx_kvarena.hpp:1-7; auto-enabled by
+# want_elastic_kv_budget() for cards <= 24.5 GiB or ctx > 131072, ncx_main.cu:436-445 — i.e. always here).
+# This model costs **10 KiB per token** (K 512 + V 512 + indexer key 256, bf16, x 8 DSA layers), so:
+#     64K live context  -> 640 MiB mapped     |  full 256K -> 2.5 GiB mapped
+# That is the "64K resident" figure in practice: the mapped footprint follows the conversation, not the
+# ceiling. Conversations that go idle are parked in the **host-RAM conversation cache**
+# (`--conversation-cache-mib`, needs `--prefix-cache 1`; log line "[ncx] serve: host-RAM conversation
+# cache ON"), which is where the remainder of the context lives in RAM. Expert weights that do not fit
+# the VRAM resident tier are pinned in host RAM (`--ram-gib`).
+services:
+  ncx:
+    # the accepted build for this shape (v0.2.41 + Batch 0 + Batch 1, staging verified).
+    # switch to another tag to A/B: strata-exp:b931c3063, strata-exp:v44a, ... (docker images | grep strata-exp)
+    image: strata-exp:${TAG:-b1}
+    container_name: strata-ncx-ultra
+    restart: unless-stopped
+    stdin_open: true          # the serve protocol is stdin/stdout
+    tty: true                 # keeps the line protocol line-buffered; docker attach works
+    working_dir: /data
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              # host GPU 1 = the first V100 (host device 0 is the P1000 the box keeps for display).
+              # ONE card on purpose: this is the single-card variant; no --peer-device anywhere.
+              device_ids: ["1"]
+              capabilities: [gpu]
+    ulimits:
+      memlock:
+        soft: -1              # pinned expert tier + parked conversations need unlimited memlock
+        hard: -1
+    shm_size: 2gb
+    ipc: host
+    volumes:
+      - /models:/data                                         # packs + tokenizer live here
+      - ${HOME:?set HOME}/strata-baseline:${HOME?}/strata-baseline   # results/corpus stay visible at the same path
+    environment:
+      LD_LIBRARY_PATH: /opt/strata-exp/lib
+      # ---- the staging knob: keeps a 16K prompt at one expert sweep (super 4096, S=1) ----
+      # NCX_PP_STAGE=128 doubles the expert copies (S=3) and costs 26.5 % of prefill; 256 (unset default)
+      # auto-grows the scratch region and costs ~59 % — do not "helpfully" raise it (REPORT §9.22).
+      NCX_PP_STAGE: "64"
+      NCX_ELASTIC_KV: "1"     # explicit: map KV granules as the context grows, hand them back on reset()
+      NCX_PROF: "0"           # set 1 to get per-phase prefill timings on stderr
+      NCX_RAM_KEEP_GIB: "6"   # host RAM ncx keeps unmapped for the OS/other work (this box: 61 GiB total)
+    command:
+      - serve
+      - --model
+      - /data/NemoChonk-Nano-95B/NemoChonk-Nano-95B-A7B-Ultra.strata
+      # 256K = the model's position ceiling (VOCAB/positions 262144, ncx_main.cu:207)
+      - --ctx
+      - "262144"
+      - --tmax
+      - "4096"                       # the measured shape: prefill chunk 4096 (super 4096, S=1)
+      - --dmtp5
+      - /data/NemoChonk-Nano-95B/NemoChonk-Nano-95B-A7B-DMTP5.strata
+      - --spec
+      - "6"                          # non-zero = speculative decode ON (any value); --spec 0 is the kill switch.
+                                     # Without it, single-card VOLTA serve turns it on by itself only when
+                                     # >=40 % of experts are in VRAM (ncx_main.cu:5439), so state it.
+      - --prefix-cache
+      - "1"                          # required for the conversation cache below
+      - --conversation-cache-mib
+      - "4096"                       # host-RAM cache for parked conversations (ncx_serve.inc:432, :452)
+      - --conversation-cache-slots
+      - "12"
+      - --conversation-cache-min-tokens
+      - "1024"
+      # Expert tiers are left on the auto planner (that is the shape that produced the accepted numbers).
+      # If startup OOMs at 256K, cap the VRAM expert tier and give the remainder to pinned host RAM:
+      #   --vram-gib 7.5   --ram-gib 20     (and keep >=6 GiB host RAM free for the OS)
+    # no healthcheck: nothing listens on a port. Watch stderr instead:
+    #   docker logs strata-ncx-ultra | grep -E "INFO engine|READY|serve:"
+    stop_grace_period: 3m            # pinned tiers + 256K arena teardown are not instant
+
+  # one-shot: what the engine sees about the pack, no GPU work
+  info:
+    image: strata-exp:${TAG:-b1}
+    profiles: ["tools"]
+    volumes:
+      - /models:/data
+    environment:
+      LD_LIBRARY_PATH: /opt/strata-exp/lib
+    command:
+      - info
+      - --model
+      - /data/NemoChonk-Nano-95B/NemoChonk-Nano-95B-A7B-Ultra.strata
+    restart: "no"
