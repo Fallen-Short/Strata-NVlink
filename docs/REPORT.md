@@ -1753,3 +1753,27 @@ traffic mix (our production serve config is peer-*device*, where staging already
 usable clamp here: its parser comment reads `0 / <= Tmax: off`, so a chunk at or below `tmax` simply disables
 staging. The candidate fixes are therefore a patch (`max(tmax, pp_max)` peer sizing) or a raised `--tmax`, which
 costs decode-time scratch VRAM and may shrink the expert pool.
+
+### 9.21 Harness: `PEER_STRICT=1` + loud `PEER-REFUSED`, validated end to end (2026-12-29)
+
+The silent single-card fallback (`one_card()`, §9.19) is now impossible to miss in our own runs. `PEER_STRICT=1`
+(host env) is forwarded as `NCX_PEER_STRICT=1` by `v100/baseline/bench.sh`, `v100/baseline/decode_curve.sh` and
+`v100/baseline/docker/run_container.sh`, and both measurement drivers grep every arm log for
+`the two cards cannot hold all experts`, printing `!! PEER-REFUSED ... this arm is NOT a peer measurement` and
+dropping a `peer-refused` marker file even when the process exited 0. Left opt-in on purpose: arms that
+*intentionally* exercise the fallback (solo controls) must not fail by design. README section 3b documents it.
+
+Smoke test, `~/v100/baseline/pstrict_window.sh`, image `strata-exp:ppp3`, `--peer-device 1 --sizes 1024
+--ctx 16384 --rounds 1 --gen 8`, raw logs `~/strata-baseline/results/pstrict/`, driver log `~/v100/logs/pstrict.log`:
+
+| arm | flags | bench rc | gen rc | `PEER-POOL (P2P)` lines | refusal lines | marker | recorded |
+|---|---|---|---|---|---|---|---|
+| `fit` | `--peer-pool`, `NCX_PP_STAGE=64` | 0 | 4 | 1 | 0 | none | prefill 425.2 tok/s @1024, decode 78.32, hit 0.7024, VRAM 15.50 GiB, RAM 29.06 GiB |
+| `refuse` | (peer-device only) | 6 | 6 | 0 | 1 | `refuse/r1/peer-refused` | none - summary.json lists `prefill {}`, `decode null`, and the gate prints `**refuse**: **NO DATA** ... no gate can be read here` |
+
+So: strict mode converts the fallback into `rc=6` (matching the manual probe in §9.20's follow-up), the driver
+still surfaces it for the `gen` log too (`pstrict.log:39` and `:46`), and the reporting layer refuses to grade an
+arm with no data. One flag choice of mine to note so nobody misreads the table: `fit`'s `gen` leg failed with
+`forward: T=1 pos=16384 exceeds limits` because I set `--ctx 16384` and asked for `--gen 8` in the same window -
+`--ctx` has to leave headroom for the generated tokens. Unrelated to `NCX_PEER_STRICT`, which only governs the
+peer plan.
