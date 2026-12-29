@@ -1777,3 +1777,59 @@ arm with no data. One flag choice of mine to note so nobody misreads the table: 
 `forward: T=1 pos=16384 exceeds limits` because I set `--ctx 16384` and asked for `--gen 8` in the same window -
 `--ctx` has to leave headroom for the generated tokens. Unrelated to `NCX_PEER_STRICT`, which only governs the
 peer plan.
+
+### §9.22 Non-peer residency levers on one card: the arms-table env bug, then NCX_POOL_HEAT x NCX_PP_STAGE
+
+*(driver: user, 2026-12-29 — "Try the pool heat and pp stage, im also interested in the head_split but we will do that second")*
+
+**First the run was void, and the cause was ours.** The intended sweep (`results/pheat`) came back as five
+identical arms — prefill `{4096: 567.4, 16384: 627.6}`, hit 0.8014, decode 64.71-67.37 (pure noise), every arm
+logging the auto-grow default `+ 256 staging slots (0.80 GiB), scratch region now 384 slots (192/half)` and
+`prefill chunk 4096 (super 4096, S=1, decode 1024): 2.21 GiB borrowed from 967 hot slots (967 evicted, 33%)`.
+Reason: `bench.sh` read the arm table with `IFS=$'\t' read -r n b f e`, and bash `read` **collapses an empty
+column** — a row written `base64<TAB>b1<TAB><TAB>NCX_PP_STAGE=64` assigned the env string to *flags* and left
+*env* empty, and ncx ignores an unknown argument (rc=0, no warning). So the knob never applied. Fixed in
+`80c7422` (pad empties to `-` with awk before splitting; die if the flags column contains `KEY=VALUE`, which
+*is* the collapse signature; and verify per arm by asking the image to print its own environment into
+`<dir>/env-arm.txt`, shouting `!! ARM-ENV MISSING` if a requested variable is absent). Verified without a GPU
+against a 5-shape table: empty-flags, `-`-placeholder, 3- and 4-column rows all land env in column 4, and the
+broken row dies. Two earlier results are retro-annotated by this: the `ref_b1` arm of the v44pc1 window (§9.19)
+had the same empty-flags shape, so its 256-slot auto-grow and 627.6 tok/s @16K were this bug, not a property of
+the `b1` image; and `NCX_TMAX`/`NCX_PP_STAGE` rows that *did* have a non-empty flags column (b5t, b5diag, b3sum)
+were unaffected.
+
+Then the corrected sweep, one card, `strata-exp:b1`, sizes 4096/16384, `--ctx 32768 --gen 512`, 1 round, no peer
+flags anywhere (`results/pheat2`, log `~/v100/logs/pheat2.log`, arm table
+`~/v100/baseline/arms.pheat.tsv`, driver `~/v100/baseline/pheat_window.sh`):
+
+| arm | env | prefill 4K | prefill 16K | decode tok/s | @16384 chunk line | PCIe @16K |
+|---|---|---|---|---|---|---|
+| `base64` | `NCX_PP_STAGE=64` | 586.0 | **1531.7** | 67.00 | `super 16384, S=4`, 140 stg groups, 975 hot evicted (33%) | 36.15 GiB / 12,387 copies / 10.17 s |
+| `heat64` | `=64 NCX_POOL_HEAT=1` | 585.4 | **1531.8** | 67.38 | identical to `base64`, byte for byte | 36.15 GiB / 12,387 / 10.17 s |
+| `stage32` | `NCX_PP_STAGE=32` | **591.0** | 1488.1 | 67.38 | `super 16384, S=4`, 168 stg groups, 944 evicted (32%) | 36.05 GiB / 12,356 / 10.50 s |
+| `stage128` | `NCX_PP_STAGE=128` | 581.0 | 1124.9 | 67.39 | `super 12288, S=3`, 112 stg groups, 988 evicted (34%) | **72.37 GiB / 24,800 copies** / 14.03 s |
+| `heat128` | `=128 NCX_POOL_HEAT=1` | 563.3 | 1123.4 | 65.48 | identical to `stage128` | 72.37 GiB / 24,800 / 14.05 s |
+
+**`NCX_POOL_HEAT=1` is a no-op at this operating point.** Heat64 reproduces base64 and heat128 reproduces
+stage128 on every quantity — same super-block, same `S`, same staging groups, same eviction count (975 / 988),
+same upload volume and copy count, same hit rate 0.8014. Its machinery (`ncx_main.cu:709` opt-in flag,
+`:4079-4083` heat decay `h *= 0.75f` per 64 decode rows, `pick_victim_heat` at `:4222`/`:4316`) changes only
+*which* slot is sacrificed, and when the hot pool already holds the same working set the corpus will touch next,
+the victim set is the same set. Verdict: do not adopt, and do not bother tuning it.
+
+**The staging budget is not a gentle dial — it decides whether a long prompt gets one or two expert sweeps.**
+The 128-slot arms are 26.5 % slower at 16K (1124.9 vs 1531.7) for a reason unrelated to hot-pool size: their
+chunk line reads `super 12288, S=3` instead of `super 16384, S=4`, i.e. the 16K prompt is planned as a 12288
+super-block plus a 4096 remainder, and the second sweep re-uploads every expert it needs — the copy count
+doubles (24,800 vs 12,387) and the bytes double (72.37 vs 36.15 GiB). Shrinking instead is nearly free:
+`NCX_PP_STAGE=32` gains 0.9 % at 4K (591.0) and costs 2.8 % at 16K (1488.1) because fewer staging groups
+(168 vs 140 is more groups but each smaller... note: 32 slots means more, smaller groups) leaves less upload
+volume in flight (3.43 vs 3.56 GiB/s). `NCX_PP_STAGE=64` stays the pick — it is the setting that keeps
+`S=4`, i.e. the whole 16K prompt inside one super-block.
+
+Practical rule, and it explains the §9.19 `ref_b1` disaster in the same sentence: **`NCX_PP_STAGE` has to be set
+deliberately, because leaving it unset (the auto-grow path at `ncx_main.cu:3269`) lands on 256 slots, `S` drops
+further, the 16K prompt gets split even more, and the copy count goes to 49,516 (144.49 GiB) for 627.6 tok/s.**
+The monotone read across everything we have measured: 64 slots = 12,387 copies = 1531.7 tok/s; 128 = 24,800 =
+1124.9; 256 = 49,516 = 627.6. Any future sweep must assert on the `super …, S=n` line, not just on slot counts,
+because that line is where the prefill cost is decided.
