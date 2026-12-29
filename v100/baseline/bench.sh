@@ -9,7 +9,7 @@
 # Container arms: set DOCKER_IMAGE to an image-name prefix (e.g. DOCKER_IMAGE=strata-exp:) and put the tag
 # in the binary column. Each run then becomes
 #   docker run --rm <DOCKER_EXTRA> <prefix><tag> <cmd...>
-# with DOCKER_EXTRA defaulting to "-v /models:/data -v $ROOT:$ROOT --ulimit memlock=-1:-1 --shm-size=2g --gpus all"
+# with DOCKER_EXTRA defaulting to "-v /models:/data -v $ROOT:$ROOT --ulimit memlock=-1:-1 --shm-size=2g --ipc host --gpus all"
 # (the second mount makes --out paths under $ROOT land on the host, so summary.py still finds them).
 #
 # Arms file (TSV, '#' comments, first arm is the reference):
