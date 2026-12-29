@@ -1665,9 +1665,8 @@ dispatch path. Kept **off by default** (env unset ⇒ upstream-identical); `stra
 on the box for the follow-up.
 
 **Still open:** establish the deep-decode mechanism (hot-set occupancy vs restored slots); whether a raised
-`--tmax` makes the hybrid survive the golden step (and what it costs the expert pool in scratch VRAM); a stock
-`ppp3` control run to show the `OVERFLOW` line never appears with the gate on; and `NCX_PEER_STRICT=1` in our
-drivers so a refused peer plan fails loudly instead of silently running single-card.
+`--tmax` makes the hybrid survive the golden step (and what it costs the expert pool in scratch VRAM); and
+`NCX_PEER_STRICT=1` in our drivers so a refused peer plan fails loudly instead of silently running single-card.
 
 **Probe in flight (2026-12-29).** `v100/series/batch5/peer-stage/0003-Batch-5-diag-peer-dispatch-T-vs-tmax.patch`
 (diagnostic, not for upstream) prints `T`, `tmax_`, the branch taken and all three size/limit pairs, capped at 4
@@ -1706,6 +1705,15 @@ Why the bug is asymmetric in our data: `bench` mode ran the *same* image/arm/con
 prefill 16384 = 1196.9 tok/s) and logged **4 `ok` lines and zero `OVERFLOW`** - the `OVERFLOW` counter is
 independent of the `ok` cap, so its absence is a real negative. The `golden` path is the one that presents
 `T = 4096`, which is why this looked bench-invisible.
+
+**Control run: the gate is load-bearing (2026-12-29, `results/b5ctrl/stock3/r1/`).** Same image (`ppp3`, so the
+diag prints are compiled in), same flags minus `NCX_PP_PEER_ALLOW` - peer live (`PEER-POOL (P2P), GPU1 14.56 GiB
+(4679 experts) + GPU0 POOL 9.35 GiB (2926 hot`), **zero** `prefill chunk`/`NOTE staging` lines (gate on => staging
+off), **0 `OVERFLOW`**, **0 `CUDA error`**, and **all four golden artifacts written** including `context_16384.bin`;
+its diag lines are only `ok T=185 tmax=1024` (x4). Its prefill cost is the §9.20 number reproduced on the new
+build: `prefill 16384 tokens: 30.71s = 533.5 tok/s`. So `|| peer` at `ncx_main.cu:3236` is not dead weight - it
+prevents the only configuration we have found where `dispatch()` gets `T > tmax_`, and the crash follows within
+one line.
 
 The code shape supports "oversight, not intent": host-side buffers already account for the prefill chunk
 (`ncx_main.cu:1754, 1907, 1942-1943` all size from `std::max(Tmax, pp_max)`), while the peer device buffers size
