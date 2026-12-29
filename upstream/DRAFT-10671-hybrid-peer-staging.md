@@ -105,3 +105,51 @@ Would you take this, and in what shape? Options as we see them:
 
 If (1) or (2), happy to open a fresh PR against `dev` with the two hunks, the NOTE line, and
 this trace block attached. Our measurement scripts are reproducible from the numbers quoted.
+
+---
+
+## Posted update (2026-12-29) — the answer, appended to the live comment
+
+Live: https://github.com/Niko1221/Strata/pull/10671#issuecomment-8152051701 (updated 2026-12-29T03:28:45Z).
+Outcome: the gate lift is retired on our side; `NCX_TMAX=4096` is the config lever (docs/REPORT.md §9.20).
+
+
+
+---
+
+**Update (2026-12-29): we answered our own question — the gate is load-bearing, and we found the invariant it protects.**
+
+We instrumented `PeerExperts::dispatch()` to log `T`, `tmax_`, the branch taken and all three size/limit pairs (capped prints, no behaviour change), then ran the lifted-gate config and a stock control on the **same** image and flags (2x V100-SXM2, peer hops over NVLink `NV6` = 6 links x 25.781 GB/s; the ~5.4 GiB/s figures in the `[pp-pool] PCIe` lines are host->device H2D, a different link).
+
+**Lifted gate (staging live under peer residency) — the failing sequence, verbatim:**
+
+```
+[pp-pool] prefill chunk 4096 (super 16384, S=4, decode 1024): 2.84 GiB borrowed from 997 hot slots (997 evicted, 35%), 144 stg groups, 2 ms
+[pp-pool] + 64 staging slots (0.20 GiB), scratch region now 192 slots (96/half)
+[pp-pool] NOTE staging active WITH PEER RESIDENCY: GPU0 local pool 2869 hot + 192 scratch; peer groups are not borrowable
+[ncx-peer-diag] OVERFLOW T=4096 tmax=1024 direct=0 nid=163840/sz_ids=40960 nlat=6291456/sz_lat=1572864 ny=125829120/sz_y=31457280
+[ncx-peer] CUDA error cudaMemcpyPeerAsync(d_ids1_, dev1_, d_ids0, dev0_, nid, s1_): invalid argument
+```
+
+All three size classes are exactly 4.0x over (`ids` vs `tmax*10*4`, `lat` vs `tmax*TOPK*4`, `y` vs `tmax*TOPK*K*4`), and `direct=0`, so this is the ordinary P2P memcpy path (`use_direct()` only covers `T <= kDirectMaxT = 8`). **The offending `T` is the prefill chunk `pp_max` (4096), not `super_T`** — `dispatch()` sees the chunk.
+
+**Stock control** (same image/flags minus the lift): peer live (`PEER-POOL (P2P), GPU1 14.56 GiB (4679 experts) + GPU0 POOL 9.35 GiB (2926 hot`), zero staging lines, **0 `OVERFLOW`**, **0 `CUDA error`**, all four golden artifacts written, diag only `ok T=185 tmax=1024`. prefill 16384 = 533.5 tok/s. So `|| peer` in `pp_begin` is not dead weight: on this box it is the only thing that keeps `dispatch()` from seeing `T > tmax_`, and when staging is allowed the overflow print and the fatal memcpy are adjacent lines.
+
+**One path asymmetry worth flagging, because it makes the bug easy to miss:** the same image/arm/config runs `ncx bench` cleanly with staging live (`super 16384, S=4`, 1196.9 tok/s) and logs **zero** `OVERFLOW` — and that is a real negative, since the OVERFLOW counter is independent of the ok-print cap. The path that presents `T = 4096` is the full-prompt path (our golden-artifact dump), not `bench`.
+
+**Code shape suggests oversight rather than intent:** the host-side buffers already account for the prefill chunk — `ncx_main.cu:1754, 1907, 1942-1943` all size from `std::max(Tmax, pp_max)` — while the peer device buffers size from `tmax_` alone (`ncx_peer.cu:326`), and `min_bytes_for(tmax)` is described as the decode contract. Nothing sizes it for a prefill chunk.
+
+**What actually fixed the combination on our box was a config knob, not a patch:** `NCX_TMAX=4096` (honoured at `ncx_arch.hpp:417`) makes `T == tmax`, and the peer buffers grow with it. Stock, gate untouched, zero patch:
+
+```
+prefill 16384: 533.5 -> 1099.1 tok/s    decode 512: 67.3 -> 67.89    hit 0.794    0 OVERFLOW    diag ok T=4096 tmax=4096
+cost: residency 7605 -> 6506 experts (GPU1 13.28 GiB / 4266 experts + GPU0 7.30 GiB / 2240 hot + 128 scratch), because the larger decode scratch comes out of the pool
+```
+
+With `NCX_TMAX=4096` set, lifting the gate is both unnecessary and worse (prefill 503.7, decode 65.01 tok/s), so **we are keeping the lift behind an env and off** — the staged-prefill win we were after is already reachable on stock through `tmax`.
+
+**Two small asks, independent of whether the combination is ever supported:**
+1. If it is meant to work someday, sizing the peer staging buffers from `max(tmax_, pp_max)` looks like the minimal change, and the prefill-chunk dispatch path is the thing to cover with a test (a full-prompt 16K prefill under peer-pool is what exposed it for us).
+2. When a peer split is configured but the plan cannot hold all experts, the fallback to a single card is **silent** unless `NCX_PEER_STRICT=1`. Several of our own arms that we labelled "peer" were quietly single-card runs, which mis-attributed a whole afternoon of numbers. A one-line warning (or a `[ncx] PEER-REFUSED` marker) at the fallback would save the next person that; we are adding `NCX_PEER_STRICT=1` to our harness regardless.
+
+Still running: the deep-decode curve at `NCX_TMAX=4096` — the lost ~1100 resident experts are exactly what protects decode at 16K depth, so we want to know whether the prefill win gives that back (recorded stock curve at 1024/4096/16384 depth: 61.4 / 60.8 / 63.3 tok/s). Will post whichever way it lands.

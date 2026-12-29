@@ -1658,15 +1658,14 @@ the shape that would yield `invalid argument`. **Not proven**: our hybrid `bench
 print of `T` vs `tmax`/`sz_ids_`. Posted to upstream with that question (comment 8152051701, updated
 2026-12-29T00:28:48Z).
 
-**Verdict (revised again, and now firmer).** The gate lift is safe for the paths we exercised, but it is **not
-shippable as-is**: the hybrid arm aborts our golden-artifact step with a peer P2P copy error, the decode cost at
-≥4K depth is −26 %, and the leading explanation is that staging breaks a buffer-size contract in the peer
-dispatch path. Kept **off by default** (env unset ⇒ upstream-identical); `strata-exp:ppp2` and the patch stay
-on the box for the follow-up.
+**Verdict (final for Batch 5).** The gate lift is **retired**: it is not needed to get the prefill win, it costs
+decode, and it breaks the peer buffer contract (crash on the full-prompt path). `strata-exp:ppp2`/`ppp3` and
+`0001` stay on the box, but nothing from Batch 5 ships; the actionable output is the `NCX_TMAX` trade below and
+the `NCX_PEER_STRICT=1` harness change (still unapplied, user's call).
 
-**Still open:** establish the deep-decode mechanism (hot-set occupancy vs restored slots); whether a raised
-`--tmax` makes the hybrid survive the golden step (and what it costs the expert pool in scratch VRAM); and
-`NCX_PEER_STRICT=1` in our drivers so a refused peer plan fails loudly instead of silently running single-card.
+**Answered:** the deep-decode mechanism is residency, and it is now measured rather than inferred - see the
+`NCX_TMAX` section for the 7605 -> 6545 expert / -7-11 % decode pair. Remaining: `NCX_PEER_STRICT=1` in our
+drivers so a refused peer plan fails loudly instead of silently running single-card.
 
 **Probe in flight (2026-12-29).** `v100/series/batch5/peer-stage/0003-Batch-5-diag-peer-dispatch-T-vs-tmax.patch`
 (diagnostic, not for upstream) prints `T`, `tmax_`, the branch taken and all three size/limit pairs, capped at 4
@@ -1717,7 +1716,40 @@ one line.
 
 The code shape supports "oversight, not intent": host-side buffers already account for the prefill chunk
 (`ncx_main.cu:1754, 1907, 1942-1943` all size from `std::max(Tmax, pp_max)`), while the peer device buffers size
-from `tmax` alone (`ncx_peer.cu:326`). `--tmax` is a real flag (`ncx_main.cu:5302`), but `NCX_PP_CHUNK` is not a
+from `tmax` alone (`ncx_peer.cu:326`).
+
+**`NCX_TMAX` is the real lever, and it is a trade rather than a free win (2026-12-29, `results/b5t/` +
+`logs/decode-curve-20261229-031846.json` and `-033020.json`).** `NCX_TMAX` is honoured (`ncx_arch.hpp:417`
+`k.default_tmax = env_int("NCX_TMAX", ...)`), and at 4096 the peer buffers grow with `tmax_`, so the stock
+prefill chunk (4096) becomes legal: diag `ok T=4096 tmax=4096`, 0 `OVERFLOW`, 0 CUDA errors, 4/4 golden.
+
+```
+bench, ctx 32768, 16K prefill + gen 512 (all ppp3, --peer-pool, NCX_PP_STAGE=64):
+  tmax=1024 stock        prefill 533.5   decode 67.3   hit 0.790   resident 4679+2926 = 7605   golden 4/4
+  tmax=4096 stock        prefill 1099.1  decode 67.89  hit 0.794   resident 4266+2240 = 6506   golden 4/4
+  tmax=1024 hybrid       prefill 1196.9  decode 67.75  hit 0.80    resident 7605                golden 3/4 + crash
+  tmax=4096 hybrid       prefill 503.7   decode 65.01  hit 0.797   resident 6506                golden 4/4
+```
+
+At `tmax=4096` the gate lift is unnecessary *and* harmful (prefill 503.7 vs 1099.1); its diag then shows only
+`ok T=185` x12, i.e. the big dispatches it was meant to enable never appear. Deep-context check via
+`decode_curve.sh` (depths 1024/4096/16384, `--peer-pool`, two repeats of `tmax=4096`, which agree to <0.5 %):
+
+```
+depth      prefill tok/s  t1024 (n=1)  ->  t4096 (r1 / r2)        decode tok/s  t1024 (n=1)  ->  t4096 (r1 / r2)
+1024             459.4     ->  368.5 / 370.2   (-20 %)               61.4       ->  57.1 / 57.1   (-7 %)
+4096             556.4     -> 1043.3 / 1045.2   (+87 %)              60.8       ->  54.2 / 54.4   (-11 %)
+16384            659.9     -> 1167.1 / 1163.0   (+77 %)              63.3       ->  56.5 / 56.8   (-11 %)
+```
+
+Residency at `tmax=4096`: `PEER-POOL (P2P), GPU1 13.28 GiB (4266 experts) + GPU0 POOL 7.41 GiB (2279 hot + 128
+scratch)` = 6545, against 7605 at `tmax=1024`, and `READY` shows the pool shrinking accordingly (`experts 7.41
+GiB (pool)` vs 9.50). So the mechanism is exactly the one the code comment predicts: a bigger `tmax` costs decode
+scratch VRAM, which comes out of the hot pool, and ~1060 fewer resident experts costs ~7-11 % of decode at every
+depth. **Net: `NCX_TMAX=4096` is a long-prompt-ingestion knob, not a global win** - +77-87 % prefill at >=4K, but
+-20 % prefill at 1K and -7-11 % decode, and it is workload-dependent, so the serve decision stays with the
+traffic mix (our production serve config is peer-*device*, where staging already runs chunks of 4096 against
+`tmax=1024` legally because there is no peer memcpy contract to violate). `--tmax` is a real flag (`ncx_main.cu:5302`), but `NCX_PP_CHUNK` is not a
 usable clamp here: its parser comment reads `0 / <= Tmax: off`, so a chunk at or below `tmax` simply disables
 staging. The candidate fixes are therefore a patch (`max(tmax, pp_max)` peer sizing) or a raised `--tmax`, which
 costs decode-time scratch VRAM and may shrink the expert pool.
