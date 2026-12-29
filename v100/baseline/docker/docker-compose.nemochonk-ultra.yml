@@ -35,8 +35,12 @@
 # the VRAM resident tier are pinned in host RAM (`--ram-gib`).
 services:
   ncx:
-    # the accepted build for this shape (v0.2.41 + Batch 0 + Batch 1, staging verified).
-    # switch to another tag to A/B: strata-exp:b931c3063, strata-exp:v44a, ... (docker images | grep strata-exp)
+    # the accepted build for this shape (v0.2.41 + Batch 0 + Batch 1, staging verified): pp16K 1533.7.
+    # Do NOT "upgrade" this to the v0.2.44-based tags: strata-exp:v44a (v0.2.44 + the 7 patches that land)
+    # measures 67.60 decode / 564.0 / 1144.8 with NCX_PP_STAGE=64, because #10579 and #10671 conflict at
+    # v0.2.44 so the env var no longer pins the super-batch (it logs `super 16384, S=4`, not `S=1`) - a 25 %
+    # prefill loss for no decode gain. Rebase only after hand-resolving those two onto the peer_pool rewrite.
+    # (docs/REPORT.md §9.26; results ~/strata-baseline/results/docker-fb2_v44a_stg/.)
     image: strata-exp:${TAG:-b1}
     container_name: strata-ncx-ultra
     restart: unless-stopped
