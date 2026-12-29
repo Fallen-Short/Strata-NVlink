@@ -292,6 +292,10 @@ RUN=(-d --name "$NAME" "${GPU_ARGS[@]}" --ulimit memlock=-1:-1 --shm-size=2g --i
       -v "$MODELS_HOST:/data" -v "$ROOT:$ROOT" "${EXTRA_VOL[@]+"${EXTRA_VOL[@]}"}")
 ENVD=(-e "CTX=$CTX" -e "PEER_DEVICE=$PEER_DEVICE" "${EXTRA_ENV[@]+"${EXTRA_ENV[@]}"}")
 [ -n "$PACK" ] && ENVD+=(-e "PACK=$PACK")
+# PEER_STRICT=1 makes the serve container refuse to start when the peer split cannot fit (ncx exits 6 right after
+# "peer plan: the two cards cannot hold all experts") instead of silently serving from one card - the failure
+# mode that mis-labelled two Batch 5 arms. Unset by default: a solo run is a legitimate mode, so this is opt-in.
+[ "${PEER_STRICT:-}" = 1 ] && ENVD+=(-e "NCX_PEER_STRICT=1")
 IMG="$IMAGE_NAME:$LABEL"
 
 # never start a model load on top of whatever already owns the cards

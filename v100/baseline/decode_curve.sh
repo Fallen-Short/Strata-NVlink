@@ -111,6 +111,9 @@ LIST="$ROOT/logs/decode-curve-$STAMP.list"; : > "$LIST"
 for img in "${IMAGES[@]}"; do
   EXTRA_ARR=(); [ -n "$EXTRA" ] && read -r -a EXTRA_ARR <<< "$EXTRA"
   EARGS=(); for kv in "${ENVS[@]+"${ENVS[@]}"}"; do EARGS+=(-e "$kv"); done
+  # PEER_STRICT=1 => -e NCX_PEER_STRICT=1: a peer split that cannot fit exits 6 instead of silently re-planning
+  # onto one card. Arms that intentionally want the fallback (a solo control) must leave it unset.
+  [ "${PEER_STRICT:-}" = 1 ] && EARGS+=(-e NCX_PEER_STRICT=1)
   # the tag must include the envs: two arms can share image+flags and differ only by env (Batch 5's
   # A/B/H arms do), and without this they would write over each other's log file.
   env_tag=""; for kv in "${ENVS[@]+"${ENVS[@]}"}"; do env_tag="$env_tag $kv"; done
@@ -124,6 +127,9 @@ for img in "${IMAGES[@]}"; do
       --max-prompts 999 --gen "$GEN" > "$logf" 2>&1
   rc=$?
   [ "$rc" = 0 ] || log "WARN: $img rc=$rc (a depth may not fit the cards - see $logf)"
+  if grep -q 'the two cards cannot hold all experts' "$logf" 2>/dev/null; then
+    log "WARN: PEER-REFUSED - $img fell back to a single card; this curve is NOT a peer measurement (see $logf)"
+  fi
   echo "$img|$logf" >> "$LIST"
 done
 

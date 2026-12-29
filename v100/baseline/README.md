@@ -144,6 +144,22 @@ rather than silently averaged in. The published dual-V100 qualification locked c
 (`200 W / 1020 MHz SM / 877 MHz HBM2`, ECC off, zero throttle events); the command is in `bench.sh --clocks`
 output — run it yourself as root, it is not run automatically.
 
+### 3b. Peer splits: the silent single-card fallback, and `PEER_STRICT=1`
+
+If a peer split is requested (`--peer-device`) but the plan cannot hold all experts, the engine prints
+`[ncx] peer: peer plan: the two cards cannot hold all experts (experts 42.21 GiB, room 9.38 GiB on GPU0 + 14.56 GiB on GPU1)`
+and then **resets the peer and re-plans on one card** (`one_card()`, `engine/src/nemochonk/ncx/ncx_peer_engine.inc:13-31`)
+- a run that exits 0 and looks like a two-card measurement. Two Batch 5 arms were mis-labelled this way before we
+noticed. With `NCX_PEER_STRICT=1` the same situation is a hard failure (`ncx` exits **6**, measured 2026-12-29 on
+`strata-exp:ppp3`: `--peer-pool` => rc 0 with `PEER-POOL (P2P), GPU1 14.56 GiB (4679 experts) + GPU0 9.47 GiB
+(2965 hot`; `--peer-device` alone => rc **6** immediately after that line).
+
+The drivers therefore honour **`PEER_STRICT=1`** (host env, forwarded as `NCX_PEER_STRICT=1` by `bench.sh`,
+`decode_curve.sh` and `docker/run_container.sh`), and `bench.sh`/`decode_curve.sh` also grep every arm's log for
+the refusal line and print `!! PEER-REFUSED` plus a `peer-refused` marker file even when the exit code was 0.
+Keep `PEER_STRICT` unset for arms that *intentionally* exercise the fallback (e.g. a solo control) - otherwise
+they will fail by design.
+
 ## 4. Read the summary
 
 `bench.sh` runs `summary.py` at the end. It prints, per arm:

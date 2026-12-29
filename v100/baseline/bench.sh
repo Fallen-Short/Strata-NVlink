@@ -182,6 +182,12 @@ run() {  # run <dir> <logname> <cmd...>
   local rc=$?
   echo "  rc=$rc  ($log)"
   [ "$rc" = 0 ] || tail -5 "$d/$log.err" | sed 's/^/    /'
+  # A refused peer split is SILENT unless NCX_PEER_STRICT=1: the engine resets the peer and re-plans on one
+  # card (one_card()), which is how two of our own "peer" arms turned out to be single-card runs. Surface it.
+  if grep -q 'the two cards cannot hold all experts' "$d/$log.err" 2>/dev/null; then
+    echo "  !! PEER-REFUSED: fell back to a single card - this arm is NOT a peer measurement ($d/$log.err)"
+    : > "$d/peer-refused"
+  fi
   return $rc
 }
 
@@ -204,6 +210,10 @@ for ((r = 1; r <= ROUNDS; r++)); do
     for kv in "${env_set[@]+"${env_set[@]}"}"; do
       ENVSET+=("$kv"); EARGS+=(-e "$kv")
     done
+    # PEER_STRICT=1 turns the silent single-card fallback into a hard failure (ncx exits 6 after printing
+    # "peer plan: the two cards cannot hold all experts"). Set it on arms where a real peer split is REQUIRED.
+    # Arms that intentionally measure the fallback (e.g. a solo control) must leave it unset.
+    [ "${PEER_STRICT:-}" = 1 ] && { ENVSET+=(NCX_PEER_STRICT=1); EARGS+=(-e NCX_PEER_STRICT=1); }
     if [ -n "${DOCKER_IMAGE:-}" ]; then
       BINCMD=(docker run --rm "${DOCKER_EXTRA_ARR[@]}" "${EARGS[@]+"${EARGS[@]}"}" "$NCX_BIN")
       ENVSET=()
