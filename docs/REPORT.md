@@ -1664,10 +1664,10 @@ shippable as-is**: the hybrid arm aborts our golden-artifact step with a peer P2
 dispatch path. Kept **off by default** (env unset ⇒ upstream-identical); `strata-exp:ppp2` and the patch stay
 on the box for the follow-up.
 
-**Still open:** print `T` vs `sz_ids_` in `PeerExperts::dispatch()` (needs a ~35 min build, no downtime) to
-confirm or kill the buffer-contract hypothesis; establish the deep-decode mechanism (hot-set occupancy vs
-restored slots); whether the golden-path crash reproduces in `bench` under a different `tmax`/`--ids`; and
-`NCX_PEER_STRICT=1` in our drivers so a refused peer plan fails loudly instead of silently running single-card.
+**Still open:** establish the deep-decode mechanism (hot-set occupancy vs restored slots); whether a raised
+`--tmax` makes the hybrid survive the golden step (and what it costs the expert pool in scratch VRAM); a stock
+`ppp3` control run to show the `OVERFLOW` line never appears with the gate on; and `NCX_PEER_STRICT=1` in our
+drivers so a refused peer plan fails loudly instead of silently running single-card.
 
 **Probe in flight (2026-12-29).** `v100/series/batch5/peer-stage/0003-Batch-5-diag-peer-dispatch-T-vs-tmax.patch`
 (diagnostic, not for upstream) prints `T`, `tmax_`, the branch taken and all three size/limit pairs, capped at 4
@@ -1681,3 +1681,35 @@ constraint found on the way: `0001` and `0002` (the `pp_begin` refusal-reason pr
 patch the same gate region — `docker_build.sh: git apply -3 failed for …0002-Batch-5-pp-pool-refusal-reasons.patch`
 — so `ppp3` carries `0001` + `0003` only. (Correction: my first `ppp3` attempt, which passed all three patches,
 did fail at that step; I had mis-read the log as benign.)
+
+**Probe outcome: the buffer-contract hypothesis is CONFIRMED (2026-12-29).** `strata-exp:ppp3` built (batch 0/1 +
+`0001` + `0003`) and the watcher ran arm `hybrid_diag` (`results/b5diag/hybrid_diag/r1/`); the failing sequence in
+`golden.err` is unambiguous:
+
+```
+14: [ncx-peer-diag] ok       T=185  tmax=1024 direct=0 nid=7400/sz_ids=40960    nlat=284160/sz_lat=1572864   ny=5683200/sz_y=31457280
+31: [pp-pool] prefill chunk 4096 (super 16384, S=4, decode 1024): 2.84 GiB borrowed from 997 hot slots (997 evicted, 35%), 144 stg groups, 2 ms
+33: [pp-pool] NOTE staging active WITH PEER RESIDENCY (NCX_PP_PEER_ALLOW): GPU0 local pool 2869 hot + 192 scratch; peer groups are not borrowable
+34: [ncx-peer-diag] OVERFLOW T=4096 tmax=1024 direct=0 nid=163840/sz_ids=40960  nlat=6291456/sz_lat=1572864  ny=125829120/sz_y=31457280
+35: [ncx-peer] CUDA error cudaMemcpyPeerAsync(d_ids1_, dev1_, d_ids0, dev0_, nid, s1_) at /src/engine/src/nemochonk/ncx/ncx_peer.cu:568: invalid argument
+```
+
+All three size classes are over the peer buffers' limits (ids 4.0x, lat 4.0x, y 4.0x), so the contract is
+**`T <= tmax`**, exactly as suspected - with two corrections to my earlier framing: (a) the offending `T` is the
+**prefill chunk `pp_max` = 4096**, not `super_T` (16384) - `dispatch()` sees the chunk; (b) `direct=0`, so the
+failing call is the ordinary P2P memcpy path (`use_direct()` only covers `T <= kDirectMaxT = 8`, `ncx_peer.hpp:75-77`),
+meaning *every* prefill dispatch already uses this memcpy and stock peer-pool survives only because its chunk
+stays `<= tmax`.
+
+Why the bug is asymmetric in our data: `bench` mode ran the *same* image/arm/config with staging live
+(`results/b5diag/hybrid_diag/r1/bench.err`: `prefill chunk` + `NOTE staging` present, `super 16384, S=4`,
+prefill 16384 = 1196.9 tok/s) and logged **4 `ok` lines and zero `OVERFLOW`** - the `OVERFLOW` counter is
+independent of the `ok` cap, so its absence is a real negative. The `golden` path is the one that presents
+`T = 4096`, which is why this looked bench-invisible.
+
+The code shape supports "oversight, not intent": host-side buffers already account for the prefill chunk
+(`ncx_main.cu:1754, 1907, 1942-1943` all size from `std::max(Tmax, pp_max)`), while the peer device buffers size
+from `tmax` alone (`ncx_peer.cu:326`). `--tmax` is a real flag (`ncx_main.cu:5302`), but `NCX_PP_CHUNK` is not a
+usable clamp here: its parser comment reads `0 / <= Tmax: off`, so a chunk at or below `tmax` simply disables
+staging. The candidate fixes are therefore a patch (`max(tmax, pp_max)` peer sizing) or a raised `--tmax`, which
+costs decode-time scratch VRAM and may shrink the expert pool.
