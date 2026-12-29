@@ -139,6 +139,16 @@ NCX=~/strata-baseline/bin/base/ncx NCX_B=~/strata-baseline/bin/b0/ncx \
 ~/strata/v100/baseline/bench.sh --label cmp1 --pack ... --arms arms.tsv
 ```
 
+The arm table is `name<TAB>binary-or-tag<TAB>extra flags<TAB>extra env`. Both column 3 and column 4 may be
+empty, and writing `-` for "none" is also accepted — but be aware of what it used to do: bash's `read` collapses
+an empty column, so a row like `base64<TAB>b1<TAB><TAB>NCX_PP_STAGE=64` used to land `NCX_PP_STAGE=64` in the
+*flags* column, where `ncx` ignores it as an unknown argument (rc=0, no warning) and the arm silently measures
+the default config. `bench.sh` now pads empty columns before splitting, refuses any row whose flags column
+contains `KEY=VALUE`, and verifies the result per arm by asking the image itself to print its environment into
+`<results>/<arm>/r<N>/env-arm.txt`; a variable that did not land prints `!! ARM-ENV MISSING`. Trust that line,
+not the arm table you wrote — an env variable that never reached the process is otherwise indistinguishable from
+a knob that does nothing.
+
 Each arm records `nvidia-smi` clocks/power before and after, so a run where a card downclocked is visible
 rather than silently averaged in. The published dual-V100 qualification locked clocks
 (`200 W / 1020 MHz SM / 877 MHz HBM2`, ECC off, zero throttle events); the command is in `bench.sh --clocks`

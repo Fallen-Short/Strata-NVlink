@@ -1822,9 +1822,10 @@ The 128-slot arms are 26.5 % slower at 16K (1124.9 vs 1531.7) for a reason unrel
 chunk line reads `super 12288, S=3` instead of `super 16384, S=4`, i.e. the 16K prompt is planned as a 12288
 super-block plus a 4096 remainder, and the second sweep re-uploads every expert it needs — the copy count
 doubles (24,800 vs 12,387) and the bytes double (72.37 vs 36.15 GiB). Shrinking instead is nearly free:
-`NCX_PP_STAGE=32` gains 0.9 % at 4K (591.0) and costs 2.8 % at 16K (1488.1) because fewer staging groups
-(168 vs 140 is more groups but each smaller... note: 32 slots means more, smaller groups) leaves less upload
-volume in flight (3.43 vs 3.56 GiB/s). `NCX_PP_STAGE=64` stays the pick — it is the setting that keeps
+`NCX_PP_STAGE=32` gains 0.9 % at 4K (591.0) and costs 2.8 % at 16K (1488.1). At 32 slots the same super-block is
+fed through more, smaller groups (168 stg groups vs 140 at 64) and the PCIe rate across the 16K prefill falls to
+3.43 from 3.56 GiB/s; I am not claiming the micro-mechanism is nailed — the honest claim is only that both
+directions off 64 move prefill by a few percent, while the 128 direction moves it by a quarter. `NCX_PP_STAGE=64` stays the pick — it is the setting that keeps
 `S=4`, i.e. the whole 16K prompt inside one super-block.
 
 Practical rule, and it explains the §9.19 `ref_b1` disaster in the same sentence: **`NCX_PP_STAGE` has to be set
