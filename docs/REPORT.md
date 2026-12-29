@@ -1582,7 +1582,8 @@ single-card staged (`results/b5conf/summary.json` shows `{'4096': ~587.6, '16384
 hit 0.8014, `ram 43.52` for all three, and `grep -c -i peer b5conf/ppp2_hybrid/r1/bench.err` = 0) — that bench
 phase is void; `~/v100/baseline/b5_refuse_window.sh:23` is the correct invocation.
 
-**What works (single round, ctx 32768, 4K/16K, gen 512, `results/b5r-*` and `results/b5link-no`):**
+**What works (single round, ctx 32768, 4K/16K, gen 512, `results/b5r-*` and `results/b5link-no`; superseded by
+the 2-round `b5ab` table further down, which is the one to quote):**
 
 | arm | decode tok/s | pp4096 | pp16384 | hit | RAM GiB | golden agg md5 |
 |---|---:|---:|---:|---:|---:|---|
@@ -1617,6 +1618,53 @@ greedy `810932278fcd…` and golden md5s), and it is now **upstream's call**: po
 corrected framing. For us it stays **off by default**: answer-length-heavy traffic prefers stock peer-pool
 (63.3 vs 46.8 tok/s at 16K depth), so the hybrid is a long-context-ingestion mode, not a strict improvement.
 
-**Still open:** re-run the bench A/B with the fixed invocation, 2 rounds × 2 sizes (~4–6 min downtime) to confirm
-the hybrid decode figure in bench mode; establish the decode-loss mechanism (hot-set occupancy vs restored slots);
+**Corrected bench A/B (2 rounds, fixed invocation, `results/b5ab/`).** `~/v100/baseline/b5_ab_window.sh`,
+arms `~/v100/baseline/arms.b5ab.tsv` (both `--peer-pool`, `NCX_PP_STAGE=64`; hybrid adds
+`NCX_PP_PEER_ALLOW=1`), ctx 32768, gen 512, `--peer-device 1`:
+
+| arm | pp4096 (r1 / r2) | pp16384 (r1 / r2) | decode (r1 / r2) | hit | RAM GiB |
+|---|---|---|---|---|---|
+| stock (`ALLOW` unset) | 497.1 / 495.9 | 535.3 / 535.3 | 74.49 / 74.64 | 0.8589 | 29.06 |
+| hybrid (`ALLOW=1`) | 455.4 / 446.3 | **1279.1 / 1196.0** | 74.73 / 75.03 | 0.8741 | 29.12 |
+
+The gate behaves exactly as intended in the stock arm (**zero** `[pp-pool]` lines) and the hybrid arm logs
+`super 4096, S=1` + `super 16384, S=4` with `borrowed from 796/1000 hot slots` in **both** rounds. Greedy token
+streams are bit-identical (`md5` of the token column = `410899e3d8` for both; the earlier whole-file md5
+"difference" was only the timing text). Hybrid prefill at 16K is **+131 %** over stock, at 4K it is **−9 %**
+(borrow/restore cost on a chunk that did not need staging: `796 evicted`, restore 689 ms). Decode in bench
+mode is unchanged (+0.3 %), which is precisely the measurement that the per-depth curve in §9.20 above
+shows to be misleading.
+
+**The hybrid arm then crashed our `golden` step, and this is likely what `|| peer` protects**
+(`results/b5ab/hybrid/r1/golden.err`; the single occurrence across that arm's 6 logs — bench r1/r2 and gen
+r1/r2 are clean):
+
+```
+[kv] elastic pool shrink: hot slots 2926 -> 2869 (freed 0.166 GiB VRAM for KV growth)
+[kv] pos 16384: mapped 0.156 GiB of 0.31 GiB reserved; device used 15.64 GiB
+[pp-pool] prefill chunk 4096 (super 16384, S=4, decode 1024): 2.84 GiB borrowed from 997 hot slots (997 evicted, 35%), 144 stg groups, 1 ms
+[pp-pool] NOTE staging active WITH PEER RESIDENCY: GPU0 local hot 2869 + scratch 192; peer groups are not borrowable
+[ncx-peer] CUDA error cudaMemcpyPeerAsync(d_ids1_, dev1_, d_ids0, dev0_, nid, s1_) at ncx_peer.cu:556: invalid argument
+```
+
+The stock arm reached the same `[kv] pos 16384` and wrote `context_16384.bin` (12,648,452 bytes); the hybrid
+run died there, so its `golden.md5` has 3 entries instead of 4. The peer dispatch path appears to assume the
+per-call token count never exceeds `tmax`: `ncx_peer.cu:326` `sz_ids_ = (size_t)tmax * 10 * 4;` versus
+`ncx_peer.cu:537` `const size_t nid = (size_t)T * 10 * 4, ...` in `PeerExperts::dispatch(int slot, int T, ...)`,
+with the failing copy at `ncx_peer.cu:556`. `pp_begin` deliberately returns `super_T` (16384 here, S=4 x 4096)
+as the prefill chunk size while this run's `tmax` is 1024 — so `T * 10 * 4` exceeding `tmax * 10 * 4` is exactly
+the shape that would yield `invalid argument`. **Not proven**: our hybrid `bench` runs with the same
+`super 16384, S=4` did not crash, so the `T` actually reaching `dispatch()` in the golden path needs a one-line
+print of `T` vs `tmax`/`sz_ids_`. Posted to upstream with that question (comment 8152051701, updated
+2026-12-29T00:28:48Z).
+
+**Verdict (revised again, and now firmer).** The gate lift is safe for the paths we exercised, but it is **not
+shippable as-is**: the hybrid arm aborts our golden-artifact step with a peer P2P copy error, the decode cost at
+≥4K depth is −26 %, and the leading explanation is that staging breaks a buffer-size contract in the peer
+dispatch path. Kept **off by default** (env unset ⇒ upstream-identical); `strata-exp:ppp2` and the patch stay
+on the box for the follow-up.
+
+**Still open:** print `T` vs `sz_ids_` in `PeerExperts::dispatch()` (needs a ~35 min build, no downtime) to
+confirm or kill the buffer-contract hypothesis; establish the deep-decode mechanism (hot-set occupancy vs
+restored slots); whether the golden-path crash reproduces in `bench` under a different `tmax`/`--ids`; and
 `NCX_PEER_STRICT=1` in our drivers so a refused peer plan fails loudly instead of silently running single-card.
