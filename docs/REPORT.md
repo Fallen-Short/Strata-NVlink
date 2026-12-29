@@ -1834,3 +1834,51 @@ further, the 16K prompt gets split even more, and the copy count goes to 49,516 
 The monotone read across everything we have measured: 64 slots = 12,387 copies = 1531.7 tok/s; 128 = 24,800 =
 1124.9; 256 = 49,516 = 627.6. Any future sweep must assert on the `super …, S=n` line, not just on slot counts,
 because that line is where the prefill cost is decided.
+
+### §9.23 NCX_HEAD_SPLIT is unreachable on Volta, so its null result is not a measurement
+
+*(driver: user, 2026-12-29 — "Can we specifically build to use one card for prefill and use both on decode?" → after §9.22, "the head_split … we will do that second")*
+
+The two-arm window (`results/hs`, image `strata-exp:b1`, one card, `NCX_PP_STAGE=64`, 4K/16K, ctx 32768, gen 512,
+**2 rounds** interleaved, log `~/v100/logs/hs.log`, arms `~/v100/baseline/arms.hs.tsv`, driver
+`~/v100/baseline/hs_window.sh`) came back flat:
+
+| arm | decode tok/s | pp4096 | pp16384 | hit | greedy |
+|---|---|---|---|---|---|
+| `base` (`STAGE=64`) | 67.365 | 585.55 | 1529.45 | 0.8014 | REF |
+| `headsplit` (`STAGE=64 NCX_HEAD_SPLIT=1`) | 67.400 (+0.05 %) | 586.45 (+0.15 %) | 1530.85 (+0.09 %) | 0.8014 | IDENTICAL |
+
+The env did land (`hs/headsplit/r1/env-arm.txt` = `NCX_HEAD_SPLIT=1 NCX_PP_STAGE=64`, verified inside the
+container by the §9.22 guard), so this is not the arms-table bug again. It is flat because **the branch can never
+execute on this machine**:
+
+```
+ncx_main.cu:1329   if (M <= 8 && ncx::gemv_dm_supported(w.K)) { ncx::launch_gemv_dm_f32(...); return; }
+ncx_main.cu:1330   static const bool head_split = getenv("NCX_HEAD_SPLIT") ...
+ncx_main.cu:1331   if (M == 1 && w.N >= 65536 && head_split) { launch_xprep(...); launch_gemv_q8_f32(...); return; }
+ncx_kernels.cu:1232  bool gemv_dm_supported(int K) { return g_trunk_dp && (K == 1536 || K == 3072 || K == 4096 || K == 6144 || K == 12288); }
+ncx_main.cu:1648   ncx::g_trunk_dp = acfg.trunk_dp ? 1 : 0;
+ncx_arch.hpp:273   case ArchClass::VOLTA: ... k.trunk_dp = true;  // "dp4a single-token trunk GEMV (sm_70 has native __dp4a)"
+```
+
+NemoChonk-Nano-95B-A7B is hidden **D = 3072** with vocabulary **262,144**, so the LM head is `[262144, 3072]`:
+`w.N = 262144 ≥ 65536` passes, but `w.K = 3072` is in the `gemv_dm_supported` list and the VOLTA arch table turns
+`trunk_dp` on, so the single-token LM-head pass returns at line 1329 into `launch_gemv_dm_f32` one line *before*
+the head_split test. `dp4a_ready` cannot intercept it either (`ncx_main.cu:696` requires `M >= 32`). Worse for the
+branch's premise: the fused kernel it exists to avoid is also off on Volta — `fuse_decode_ok` at
+`ncx_main.cu:1240` is `T == 1 && use_fuse2 && !sub_cb && !peer && !acfg.trunk_dp`. So on this box the LM head runs
+the dp4a trunk GEMV regardless of `NCX_HEAD_SPLIT`, which is exactly why two rounds produced byte-identical
+greedy text and a 0.05 % decode difference (our single-round noise band from §9.22 is 2-4 %).
+
+Verdict: **not adopted, and not worth a kbench follow-up** — a knob behind an unconditional early-return cannot be
+measured. Worth an upstream note (I have not posted anything): on every arch that sets `trunk_dp` (VOLTA at
+`ncx_arch.hpp:273` plus the Ampere/other classes at `:171`, `:200`, `:217`, `:235`), `NCX_HEAD_SPLIT` is dead
+code; checking it *above* the `gemv_dm_supported` branch would at least make the variable mean what its name
+says. Closing the §9.21-§9.22 lever family: `NCX_POOL_HEAT` is a no-op at our operating point, `NCX_HEAD_SPLIT`
+is unreachable here, and `NCX_PP_STAGE=64` remains the pick because it is what keeps a 16K prompt inside one
+super-block (`S=4`).
+
+Lesson kept (mine, not the engine's): before spending a GPU window on an env knob, read the dispatch order around
+it — reachability is free to check and costs 20 minutes to fake. Also: never `strings` a 50.7 GB `.strata` pack
+through the interactive bridge; it ran ~3 minutes, found nothing, and there is no way to send Ctrl-C over the
+terminal bridge (`terminal_send` rejects control characters), so the pane was simply unavailable.
